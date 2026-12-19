@@ -144,7 +144,7 @@ export function joinPage(defaults) {
   function render(list, state) {
     if (!list.rooms.length) { roomsBox.innerHTML = '<span class="muted">还没有加入任何共享。</span>'; return }
     roomsBox.innerHTML = list.rooms.map(function (room) {
-      var reqs = (room.requests || []).slice(0, 4).map(function (r) {
+      var reqs = (room.requests || []).slice(-8).reverse().map(function (r) {
         return '<li><div>' + esc(r.text) + ' <span class="badge">' + esc(r.status) + '</span></div>'
           + (r.reply ? '<div class="reply">' + esc(r.reply.slice(0, 400)) + '</div>' : '')
           + (r.error ? '<div class="err">' + esc(r.error) + '</div>' : '') + '</li>'
