@@ -9,6 +9,8 @@
  * @module dsh-colab/admin
  */
 
+import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+
 /** Escape HTML text. */
 function esc(value) {
   return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
@@ -220,6 +222,7 @@ export function adminPage(origin, localSecret = '') {
   pre.box { background: var(--bg); border: 1px solid var(--line); padding: 10px 12px; border-radius: 10px; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
   .hist-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 12.5px; }
   .hist-row:last-child { border-bottom: 0; }
+${PANE_CSS}
 </style></head>
 <body>
 <div class="app">
@@ -265,6 +268,7 @@ export function adminPage(origin, localSecret = '') {
       </div>
     </div>
   </main>
+${PANE_HTML}
 </div>
 
 <div class="backdrop" id="createModal">
@@ -302,14 +306,6 @@ export function adminPage(origin, localSecret = '') {
     <div class="modal-head"><h3>版本历史（Git）</h3><button class="btn" id="closeHistory" type="button">关闭</button></div>
     <p style="font-size:12px;color:var(--muted);margin:0 0 10px">每次干净工作区下的对话改文件，都会记在发言人名下。点「回退」会生成一条新的 revert 提交，不会删历史。</p>
     <div id="historyList" style="overflow:auto"></div>
-  </div>
-</div>
-
-<div class="backdrop" id="previewModal">
-  <div class="modal wide">
-    <div class="modal-head"><h3 id="previewTitle">文件预览</h3><button class="btn" id="closePreview" type="button">关闭</button></div>
-    <div id="previewMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
-    <pre class="box" id="previewBody" style="flex:1;white-space:pre-wrap;word-break:break-word"></pre>
   </div>
 </div>
 
@@ -464,15 +460,20 @@ export function adminPage(origin, localSecret = '') {
 
   function openPreview(path) {
     if (!activeId) return
-    $('previewTitle').textContent = path
-    $('previewMeta').textContent = '加载中…'
-    $('previewBody').textContent = ''
-    $('previewModal').classList.add('open')
-    api('file?shareId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)).then(function (v) {
-      $('previewMeta').textContent = '大小：' + (v.bytesText || bytesText(v.size)) + (v.truncated ? '（前 128 KB）' : '')
-      $('previewBody').textContent = v.binary ? '二进制文件（Word / Excel / PPT / 图片等），请在本地目录中打开。' : (v.text || '（空文件）')
-    }).catch(function (e) { $('previewBody').textContent = '无法预览：' + e.message })
+    filePane.open(path, 'preview')
   }
+
+${PANE_SCRIPT}
+  var filePane = createFilePane({
+    toast: showToast,
+    rawUrl: function (path, dl) {
+      return '/admin/api/raw?shareId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path) + '&s=' + encodeURIComponent(localSecret) + (dl ? '&download=1' : '')
+    },
+    loadFile: function (path) { return api('file?shareId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)) },
+    loadDiff: function (path) { return api('diff?shareId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)) },
+    saveFile: function (path, payload) { return api('save', Object.assign({ shareId: activeId, path: path, name: 'Owner' }, payload)) },
+    onChanged: function () { loadFiles() }
+  })
 
   function updateAgentBubble(node, item) {
     var agent = node.querySelector('.msg.agent')
@@ -582,7 +583,7 @@ export function adminPage(origin, localSecret = '') {
                 messages = payload.requests
                 reconcileChat(first)
                 first = false
-                if (messages.filter(function (m) { return m.commit && m.commit.short }).length > prevC) loadFiles()
+                if (messages.filter(function (m) { return m.commit && m.commit.short }).length > prevC) { loadFiles(); filePane.refresh() }
               }
             } catch (e) {}
           }
@@ -737,8 +738,6 @@ export function adminPage(origin, localSecret = '') {
   $('historyBtn').onclick = openHistory
   $('closeHistory').onclick = function () { $('historyModal').classList.remove('open') }
   $('historyModal').onclick = function (e) { if (e.target === $('historyModal')) $('historyModal').classList.remove('open') }
-  $('closePreview').onclick = function () { $('previewModal').classList.remove('open') }
-  $('previewModal').onclick = function (e) { if (e.target === $('previewModal')) $('previewModal').classList.remove('open') }
 
   $('pauseBtn').onclick = function () {
     var s = activeShare(); if (!s) return

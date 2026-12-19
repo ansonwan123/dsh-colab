@@ -20,6 +20,7 @@
     "admin.js",
     "join.js",
     "page.js",
+    "pane.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

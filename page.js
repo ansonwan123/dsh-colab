@@ -8,6 +8,8 @@
  * @module dsh-colab/page
  */
 
+import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+
 /** Escape one value for HTML text or an attribute. */
 function escapeHtml(value) {
   return String(value)
@@ -51,9 +53,11 @@ export function guestPage(input) {
   const share = input.share
   const guest = input.guest
   const ssePath = input.apiPath.replace('/x/', '/s/')
+  const rawPath = input.apiPath.replace('/x/', '/raw/')
   const boot = JSON.stringify({
     api: input.apiPath,
     sse: ssePath,
+    raw: rawPath,
     token: input.token,
     label: share.label,
     paused: share.paused === true,
@@ -215,6 +219,7 @@ export function guestPage(input) {
   .modal-head h3 { margin: 0; font-size: 15px; }
   .preview-body { flex: 1 1 auto; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 14px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; margin: 0; }
   @media (max-width: 780px) { .side { display: none; } }
+${PANE_CSS}
 </style>
 </head>
 <body>
@@ -249,14 +254,7 @@ export function guestPage(input) {
       </div>
     </div>
   </main>
-</div>
-
-<div class="backdrop" id="previewModal">
-  <div class="modal">
-    <div class="modal-head"><h3 id="previewTitle">Preview</h3><button class="btn" id="closePreview" type="button">Close</button></div>
-    <div id="previewMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
-    <pre class="preview-body" id="previewBody"></pre>
-  </div>
+${PANE_HTML}
 </div>
 
 <script>
@@ -400,18 +398,20 @@ export function guestPage(input) {
   }
 
   function openPreview(path) {
-    $('previewTitle').textContent = path
-    $('previewMeta').textContent = 'Loading…'
-    $('previewBody').textContent = ''
-    $('previewModal').classList.add('open')
-    api('file', { path: path }).then(function (v) {
-      $('previewMeta').textContent = 'Size: ' + (v.bytesText || bytesText(v.size)) + (v.truncated ? ' (first 128 KB)' : '')
-      $('previewBody').textContent = v.binary ? 'Binary file (Office document, image, etc.) — cannot preview as text here.' : (v.text || '(empty file)')
-    }).catch(function (e) {
-      $('previewMeta').textContent = ''
-      $('previewBody').textContent = 'Could not preview: ' + e.message
-    })
+    filePane.open(path, 'preview')
   }
+
+${PANE_SCRIPT}
+  var filePane = createFilePane({
+    toast: function (kind, text) { setBanner(text) },
+    rawUrl: function (path, dl) {
+      return boot.raw + '?k=' + encodeURIComponent(boot.token) + '&path=' + encodeURIComponent(path) + (dl ? '&download=1' : '')
+    },
+    loadFile: function (path) { return api('file', { path: path }) },
+    loadDiff: function (path) { return api('diff', { path: path }) },
+    saveFile: function (path, payload) { return api('save', Object.assign({ path: path }, payload)) },
+    onChanged: function () { loadFiles() }
+  })
 
   function updateAgentBubble(node, item) {
     var agent = node.querySelector('.msg.agent')
@@ -524,7 +524,7 @@ export function guestPage(input) {
         reconcile(first)
         first = false
         var nextCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
-        if (nextCommits > prevCommits) loadFiles()
+        if (nextCommits > prevCommits) { loadFiles(); filePane.refresh() }
       } catch (e) {}
     })
     es.addEventListener('delta', function (ev) {
@@ -578,8 +578,6 @@ export function guestPage(input) {
   $('send').onclick = submit
   $('refreshFiles').onclick = loadFiles
   $('fileFilter').oninput = renderFiles
-  $('closePreview').onclick = function () { $('previewModal').classList.remove('open') }
-  $('previewModal').onclick = function (e) { if (e.target === $('previewModal')) $('previewModal').classList.remove('open') }
 
   loadFiles()
   connectSse()

@@ -8,6 +8,8 @@
  * @module dsh-colab/join
  */
 
+import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+
 /** Escape HTML text. */
 function esc(value) {
   return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
@@ -259,6 +261,7 @@ export function joinPage(defaults) {
   @media (max-width: 820px) {
     .side { width: 220px; flex-basis: 220px; }
   }
+${PANE_CSS}
 </style></head>
 <body>
 <div class="app">
@@ -306,6 +309,7 @@ export function joinPage(defaults) {
       </div>
     </div>
   </main>
+${PANE_HTML}
 </div>
 
 <div class="backdrop" id="joinModal">
@@ -319,14 +323,6 @@ export function joinPage(defaults) {
       <span id="joinState" style="font-size:12px;color:var(--muted)"></span>
       <button class="btn primary" id="joinSubmit" type="button">加入并拉取文件</button>
     </div>
-  </div>
-</div>
-
-<div class="backdrop" id="previewModal">
-  <div class="modal wide">
-    <div class="modal-head"><h3 id="previewTitle">文件预览</h3><button class="btn" id="closePreview" type="button">关闭</button></div>
-    <div id="previewMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
-    <pre class="preview-body" id="previewBody"></pre>
   </div>
 </div>
 
@@ -515,22 +511,21 @@ export function joinPage(defaults) {
 
   function openPreview(path) {
     if (!activeId) return
-    $('previewTitle').textContent = path
-    $('previewMeta').textContent = '加载中…'
-    $('previewBody').textContent = ''
-    $('previewModal').classList.add('open')
-    api('file?roomId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)).then(function (v) {
-      $('previewMeta').textContent = '大小：' + (v.bytesText || bytesText(v.size)) + (v.truncated ? '（仅显示前 128 KB）' : '')
-      if (v.binary) {
-        $('previewBody').textContent = '这是二进制文件（如 Word / Excel / PowerPoint / 图片），网页无法直接显示文本。\\n\\n请点右上角「重新同步」，然后在本机共享目录里直接打开：\\n' + ((activeRoom() && activeRoom().dir) || '') + '\\\\' + path
-      } else {
-        $('previewBody').textContent = v.text || '（空文件）'
-      }
-    }).catch(function (e) {
-      $('previewMeta').textContent = ''
-      $('previewBody').textContent = '无法预览：' + e.message
-    })
+    filePane.open(path, 'preview')
   }
+
+${PANE_SCRIPT}
+  var filePane = createFilePane({
+    toast: showToast,
+    rawUrl: function (path, dl) {
+      return '/joined/api/raw?roomId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path) + '&s=' + encodeURIComponent(localSecret) + (dl ? '&download=1' : '')
+    },
+    loadFile: function (path) { return api('file?roomId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)) },
+    loadDiff: function (path) { return api('diff?roomId=' + encodeURIComponent(activeId) + '&path=' + encodeURIComponent(path)) },
+    saveFile: function (path, payload) { return api('save', Object.assign({ roomId: activeId, path: path }, payload)) },
+    pushLocal: function (path, message) { return api('push-local', { roomId: activeId, path: path, message: message }) },
+    onChanged: function () { loadFiles() }
+  })
 
   /** Build or update one turn node in place so scroll position never resets. */
   function syncTurnNode(container, item, myName) {
@@ -693,7 +688,7 @@ export function joinPage(defaults) {
                 reconcileChat(first)
                 first = false
                 var nextCommits = messages.filter(function (m) { return m.commit && m.commit.short }).length
-                if (nextCommits > prevCommits) loadFiles()
+                if (nextCommits > prevCommits) { loadFiles(); filePane.refresh() }
               }
             } catch (e) {}
           }
@@ -726,6 +721,7 @@ export function joinPage(defaults) {
   function selectRoom(roomId) {
     if (activeId === roomId) return
     activeId = roomId
+    filePane.close()
     messages = []
     optimistic = []
     files = []
@@ -826,8 +822,6 @@ export function joinPage(defaults) {
   $('emptyJoin').onclick = openJoinModal
   $('closeJoin').onclick = closeJoinModal
   $('joinModal').onclick = function (e) { if (e.target === $('joinModal')) closeJoinModal() }
-  $('closePreview').onclick = function () { $('previewModal').classList.remove('open') }
-  $('previewModal').onclick = function (e) { if (e.target === $('previewModal')) $('previewModal').classList.remove('open') }
 
   $('joinSubmit').onclick = function () {
     var body = { invite: $('invite').value.trim(), dir: $('dir').value.trim(), name: $('name').value.trim() }

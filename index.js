@@ -29,6 +29,7 @@
 
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -60,8 +61,71 @@ const ROUTE_PREFIX = '/colab'
 /** Host services this plugin needs before it activates. */
 export const inject = ['webServer']
 
-/** Request body cap for every JSON route. */
+/** Request body cap for ordinary JSON routes. */
 const BODY_LIMIT = 32 * 1024
+
+/** Request body cap for file upload JSON routes (covers 20 MB base64). */
+const UPLOAD_BODY_LIMIT = 28 * 1024 * 1024
+
+const MIME_BY_EXT = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  doc: 'application/msword',
+  xls: 'application/vnd.ms-excel',
+  ppt: 'application/vnd.ms-powerpoint',
+  md: 'text/markdown; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  csv: 'text/csv; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+}
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'])
+const OFFICE_EXTS = new Set(['docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt', 'odt', 'ods', 'odp'])
+const CODE_EXTS = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'java', 'kt', 'swift',
+  'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'php', 'rb', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd',
+  'sql', 'html', 'htm', 'css', 'scss', 'less', 'vue', 'svelte', 'json', 'yml', 'yaml',
+  'toml', 'xml', 'ini', 'cfg', 'conf', 'lock', 'dockerfile', 'makefile',
+])
+
+/** Classify one file by extension and header bytes so PDFs/Office/images/code are handled properly. */
+function classifyFile(relative, sample) {
+  const name = String(relative ?? '').toLowerCase()
+  const base = name.split('/').pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  const ext = dot >= 0 ? base.slice(dot + 1) : base
+  const header = Buffer.isBuffer(sample) ? sample.subarray(0, Math.min(sample.length, 4096)) : Buffer.alloc(0)
+  const isPdfMagic = header.length >= 5 && header.subarray(0, 5).toString('ascii') === '%PDF-'
+  const mime = MIME_BY_EXT[ext] ?? (isPdfMagic ? 'application/pdf' : 'application/octet-stream')
+
+  if (ext === 'pdf' || isPdfMagic) {
+    return { kind: 'pdf', ext: 'pdf', mime: 'application/pdf', binary: true, editable: false, uploadable: true }
+  }
+  if (IMAGE_EXTS.has(ext)) {
+    return { kind: 'image', ext, mime, binary: true, editable: false, uploadable: true }
+  }
+  if (OFFICE_EXTS.has(ext)) {
+    return { kind: 'office', ext, mime, binary: true, editable: false, uploadable: true }
+  }
+  const hasNull = header.includes(0)
+  if (hasNull) {
+    return { kind: 'binary', ext, mime, binary: true, editable: false, uploadable: true }
+  }
+  if (CODE_EXTS.has(ext)) {
+    return { kind: 'code', ext, mime: 'text/plain; charset=utf-8', binary: false, editable: false, uploadable: false }
+  }
+  return { kind: 'text', ext, mime: MIME_BY_EXT[ext] ?? 'text/plain; charset=utf-8', binary: false, editable: true, uploadable: true }
+}
 
 /** Kept requests per share. */
 const REQUEST_HISTORY = 200
@@ -1338,24 +1402,129 @@ function createRuntime(ctx, settings, store) {
     return { ok: true }
   }
 
-  /** Read a bounded text preview of one regular file inside a directory. */
+  /** Read a bounded preview of one regular file inside a directory, with accurate PDF/Office/code classification. */
   const previewFile = async (dir, relative) => {
-    const located = await resolveShareFile(dir, String(relative ?? ''), settings.room)
+    const rel = String(relative ?? '')
+    const located = await resolveShareFile(dir, rel, settings.room)
     if (located === undefined) return { ok: false, message: 'No such file in this folder.' }
     const limit = 128 * 1024
     const chunk = await readChunk(located.path, 0, limit)
     const buffer = Buffer.from(chunk.base64, 'base64')
-    const sample = buffer.subarray(0, Math.min(buffer.length, 4096))
-    const binary = sample.includes(0)
+    const info = classifyFile(rel, buffer)
     return {
       ok: true,
-      path: String(relative),
+      path: rel,
       size: chunk.size,
       bytesText: bytesText(chunk.size),
-      binary,
+      kind: info.kind,
+      mime: info.mime,
+      binary: info.binary,
+      editable: info.editable,
+      uploadable: info.uploadable,
       truncated: !chunk.eof,
-      text: binary ? '' : buffer.toString('utf8'),
+      text: info.binary ? '' : buffer.toString('utf8'),
     }
+  }
+
+  /** Read the unified git diff (uncommitted or latest commit) and recent commits for one file. */
+  const fileDiff = async (dir, relative) => {
+    const rel = String(relative ?? '')
+    if (ignoredRelative(rel)) return { ok: false, message: 'That path is outside the shared folder.' }
+    const located = await resolveShareFile(dir, rel, settings.room)
+    if (located === undefined) return { ok: false, message: 'No such file in this folder.' }
+    const sample = await readChunk(located.path, 0, 4096)
+    const info = classifyFile(rel, Buffer.from(sample.base64, 'base64'))
+
+    const histResult = await git(dir, ['log', '-n', '10', '--format=%H%x1f%h%x1f%an%x1f%at%x1f%s', '--', rel])
+    const history = histResult.ok
+      ? histResult.stdout.split('\n').filter(line => line.trim() !== '').map((line) => {
+        const [sha = '', short = '', author = '', at = '', subject = ''] = line.split('\x1f')
+        return { sha, short, author, at: Number(at) * 1000, subject }
+      })
+      : []
+
+    if (info.binary) {
+      return { ok: true, path: rel, binary: true, kind: info.kind, diff: '', uncommitted: false, commit: history[0] ?? null, history }
+    }
+
+    const working = await git(dir, ['diff', '--unified=3', 'HEAD', '--', rel])
+    if (working.ok && working.stdout.trim() !== '') {
+      return { ok: true, path: rel, binary: false, kind: info.kind, diff: working.stdout, uncommitted: true, commit: history[0] ?? null, history }
+    }
+
+    if (history.length > 0) {
+      const latest = await git(dir, ['show', '--format=', '--unified=3', history[0].sha, '--', rel])
+      return {
+        ok: true,
+        path: rel,
+        binary: false,
+        kind: info.kind,
+        diff: latest.ok ? latest.stdout : '',
+        uncommitted: false,
+        commit: history[0],
+        history,
+      }
+    }
+
+    return { ok: true, path: rel, binary: false, kind: info.kind, diff: '', uncommitted: false, commit: null, history: [] }
+  }
+
+  /** Save a manual text edit or Office/PDF upload to one file and commit only that file under the speaker's name. */
+  const saveShareFile = async (share, identity, relative, payload) => {
+    const rel = String(relative ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (ignoredRelative(rel)) return { ok: false, code: 'bad-path', message: 'That path is not allowed.' }
+    let buffer
+    if (typeof payload.base64 === 'string') {
+      buffer = Buffer.from(payload.base64, 'base64')
+    } else if (typeof payload.text === 'string') {
+      buffer = Buffer.from(payload.text, 'utf8')
+    } else {
+      return { ok: false, code: 'empty', message: 'No file content was provided.' }
+    }
+    if (buffer.length > settings.room.maxFileBytes) {
+      return { ok: false, code: 'too-large', message: `Files are limited to ${bytesText(settings.room.maxFileBytes)}.` }
+    }
+    const info = classifyFile(rel, buffer)
+    if (info.kind === 'code') {
+      return { ok: false, code: 'code-readonly', message: '代码文件仅支持通过 Git 或 DSH Agent 修改，不能直接手动覆盖。' }
+    }
+    const saved = await writeRegularFile(share.dir, rel, buffer)
+    if (saved !== true) {
+      return { ok: false, code: 'write-failed', message: 'Could not write that file safely.' }
+    }
+
+    let commit
+    let commitError
+    if (settings.git) {
+      const repo = await ensureRepo(share.dir)
+      if (repo.ok) {
+        const added = await git(share.dir, ['add', '--', rel])
+        if (added.ok) {
+          const staged = await git(share.dir, ['diff', '--cached', '--name-only', '--', rel])
+          if (staged.ok && staged.stdout.trim() !== '') {
+            const who = guestIdentity(identity.name, identity.id)
+            const note = String(payload.message ?? '').trim().replace(/\s+/g, ' ').slice(0, 60)
+            const msg = note !== '' ? `colab(${who.name}): ${note}` : `colab(${who.name}): edit ${rel}`
+            const committed = await git(
+              share.dir,
+              ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', msg, '--', rel],
+              identityEnv(who),
+            )
+            if (committed.ok) {
+              const log = await git(share.dir, ['log', '-1', '--format=%H%x1f%h%x1f%s'])
+              const [sha = '', short = '', subject = ''] = log.ok ? log.stdout.trim().split('\x1f') : []
+              commit = { sha, short, subject, files: 1, insertions: 0, deletions: 0 }
+            } else {
+              commitError = committed.stderr.trim() || committed.stdout.trim() || 'git commit failed'
+            }
+          }
+        } else {
+          commitError = added.stderr.trim() || 'git add failed'
+        }
+      }
+    }
+    emit(share.id, { type: 'state' })
+    return { ok: true, path: rel, size: buffer.length, bytesText: bytesText(buffer.length), commit, commitError }
   }
 
   /** List files in one joined room (host manifest first, local directory fallback). */
@@ -1381,19 +1550,61 @@ function createRuntime(ctx, settings, store) {
       const url = `${room.host}/room/file?path=${encodeURIComponent(rel)}&offset=0&limit=${String(128 * 1024)}`
       const chunk = await peerJson(url, { method: 'GET' }, room.token, 256 * 1024)
       const buffer = Buffer.from(String(chunk.base64 ?? ''), 'base64')
-      const binary = buffer.subarray(0, Math.min(buffer.length, 4096)).includes(0)
+      const info = classifyFile(rel, buffer)
       return {
         ok: true,
         path: rel,
         size: chunk.size ?? buffer.length,
         bytesText: bytesText(chunk.size ?? buffer.length),
-        binary,
+        kind: info.kind,
+        mime: info.mime,
+        binary: info.binary,
+        editable: info.editable,
+        uploadable: info.uploadable,
         truncated: chunk.eof !== true,
-        text: binary ? '' : buffer.toString('utf8'),
+        text: info.binary ? '' : buffer.toString('utf8'),
       }
     } catch {
       return previewFile(room.dir, rel)
     }
+  }
+
+  /** Fetch git diff for one file from the host of a joined room. */
+  const roomFileDiff = async (roomId, relative) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    const rel = String(relative ?? '')
+    if (ignoredRelative(rel)) return { ok: false, message: 'That path is not allowed.' }
+    return peerJson(`${room.host}/room/diff?path=${encodeURIComponent(rel)}`, { method: 'GET' }, room.token)
+  }
+
+  /** Save a manual text edit or uploaded binary file to the host and update the local snapshot copy. */
+  const saveJoinedFile = async (roomId, payload) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    const result = await peerJson(`${room.host}/room/upload`, { method: 'POST', body: payload }, room.token)
+    if (result.ok === true && typeof payload.path === 'string') {
+      const buffer = typeof payload.base64 === 'string'
+        ? Buffer.from(payload.base64, 'base64')
+        : Buffer.from(String(payload.text ?? ''), 'utf8')
+      await writeRegularFile(room.dir, payload.path, buffer).catch(() => false)
+    }
+    return result
+  }
+
+  /** Push one locally edited file (e.g. edited in Word/Excel/PowerPoint) from the participant's folder back to the host. */
+  const pushLocalFile = async (roomId, relative, message) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    const rel = String(relative ?? '')
+    const located = await resolveShareFile(room.dir, rel, settings.room)
+    if (located === undefined) throw new Error('That file does not exist in your local folder.')
+    const buffer = await readFile(located.path)
+    return peerJson(
+      `${room.host}/room/upload`,
+      { method: 'POST', body: { path: rel, base64: buffer.toString('base64'), message } },
+      room.token,
+    )
   }
 
   /** Look up one joined room record by id. */
@@ -1430,8 +1641,13 @@ function createRuntime(ctx, settings, store) {
     leaveRoom,
     roomFiles,
     roomFilePreview,
+    roomFileDiff,
+    saveJoinedFile,
+    pushLocalFile,
     joinedRoomOf,
     previewFile,
+    fileDiff,
+    saveShareFile,
     subscribe,
     emit,
     chatMessage,
@@ -1622,7 +1838,7 @@ function registerRoutes(ctx, runtime, settings) {
         sendJson(res, 403, { ok: false, code: 'forbidden', message: 'This link is no longer valid.' })
         return
       }
-      const body = await readJsonBody(req)
+      const body = await readJsonBody(req, UPLOAD_BODY_LIMIT)
       if (body === undefined) {
         sendJson(res, 400, { ok: false, code: 'bad-json', message: 'Read the page again.' })
         return
@@ -1651,9 +1867,38 @@ function registerRoutes(ctx, runtime, settings) {
         sendJson(res, 200, await runtime.previewFile(share.dir, body.path))
         return
       }
+      if (op === 'diff') {
+        sendJson(res, 200, await runtime.fileDiff(share.dir, body.path))
+        return
+      }
+      if (op === 'save') {
+        const result = await runtime.saveShareFile(share, guest, body.path, body)
+        sendJson(res, result.ok === true ? 200 : 400, result)
+        return
+      }
       sendJson(res, 400, { ok: false, code: 'bad-op', message: 'Unknown request.' })
     },
   }), 'dsh-colab: guest api route')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: `${ROUTE_PREFIX}/raw`,
+    auth: 'anonymous',
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { allow: 'GET' })
+        res.end()
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://placeholder')
+      const shareId = url.pathname.slice(`${ROUTE_PREFIX}/raw/`.length)
+      const share = runtime.shareOf(shareId)
+      if (share === undefined) { sendJson(res, 404, { ok: false, message: 'This share ended.' }); return }
+      const guest = runtime.guestByToken(share, url.searchParams.get('k') ?? '')
+      if (guest === undefined) { sendJson(res, 403, { ok: false, message: 'This link is no longer valid.' }); return }
+      await sendRawFile(res, share.dir, url.searchParams.get('path') ?? '', settings.room, url.searchParams.get('download') === '1')
+    },
+  }), 'dsh-colab: guest raw route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -1685,6 +1930,71 @@ function registerRoutes(ctx, runtime, settings) {
       }))
     },
   }), 'dsh-colab: guest sse route')
+}
+
+/** Send raw bytes of one regular file with its proper Content-Type (for PDF iframe, images, downloads). */
+async function sendRawFile(res, dir, relative, limits, download) {
+  const rel = String(relative ?? '')
+  const located = await resolveShareFile(dir, rel, limits)
+  if (located === undefined) {
+    sendJson(res, 404, { ok: false, message: 'No such file in this share.' })
+    return
+  }
+  const bytes = await readFile(located.path)
+  const info = classifyFile(rel, bytes)
+  const filename = (rel.split('/').pop() || 'file').replace(/["\r\n]/g, '_')
+  res.writeHead(200, {
+    'content-type': info.mime,
+    'content-length': bytes.length,
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'content-disposition': `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(filename)}"`,
+  })
+  res.end(bytes)
+}
+
+/** Proxy raw bytes from a remote host's /room/raw endpoint (falls back to local copy). */
+async function proxyRoomRaw(res, room, relative, limits, download) {
+  const rel = String(relative ?? '')
+  if (ignoredRelative(rel)) {
+    sendJson(res, 404, { ok: false, message: 'No such file in this share.' })
+    return
+  }
+  try {
+    const url = `${room.host}/room/raw?path=${encodeURIComponent(rel)}${download ? '&download=1' : ''}`
+    const upstream = await fetch(url, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${room.token}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    })
+    if (upstream.ok) {
+      const bytes = await readLimited(upstream, limits.maxFileBytes)
+      const info = classifyFile(rel, bytes)
+      const filename = (rel.split('/').pop() || 'file').replace(/["\r\n]/g, '_')
+      res.writeHead(200, {
+        'content-type': upstream.headers.get('content-type') || info.mime,
+        'content-length': bytes.length,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(filename)}"`,
+      })
+      res.end(bytes)
+      return
+    }
+  } catch {
+    // Fall through to local snapshot copy.
+  }
+  await sendRawFile(res, room.dir, rel, limits, download)
+}
+
+/** Local page plus either the x-colab-local header or ?s= query secret (for GET iframe/img/download). */
+function isLocalRaw(req, url, secret) {
+  if (!isLocalPage(req)) return false
+  const header = req.headers['x-colab-local']
+  if (typeof header === 'string' && sameSecret(header, secret)) return true
+  const query = url.searchParams.get('s') ?? ''
+  return query !== '' && sameSecret(query, secret)
 }
 
 /** Stream live chat state and token deltas over Server-Sent Events. */
@@ -1850,6 +2160,17 @@ function startSurface(runtime, settings, localSecret) {
       return
     }
 
+    if (path === '/admin/api/raw' && method === 'GET') {
+      if (!isLocalRaw(req, url, localSecret)) {
+        sendJson(res, 403, { ok: false, message: 'The owner API is local-only.' })
+        return
+      }
+      const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
+      if (share === undefined) { sendJson(res, 404, { ok: false, message: 'That share is gone.' }); return }
+      await sendRawFile(res, share.dir, url.searchParams.get('path') ?? '', settings.room, url.searchParams.get('download') === '1')
+      return
+    }
+
     if (path.startsWith('/admin/api/')) {
       if (!isLocalApi(req, localSecret)) {
         sendJson(res, 403, { ok: false, message: 'The owner API is local-only.' })
@@ -1883,6 +2204,17 @@ function startSurface(runtime, settings, localSecret) {
         return
       }
       sendHtml(res, 200, joinPage({ dir: join(defaultsDir, 'room'), name: '', localSecret }))
+      return
+    }
+
+    if (path === '/joined/api/raw' && method === 'GET') {
+      if (!isLocalRaw(req, url, localSecret)) {
+        sendJson(res, 403, { ok: false, message: 'The participant API is local-only.' })
+        return
+      }
+      const room = runtime.joinedRoomOf(url.searchParams.get('roomId') ?? '')
+      if (room === undefined) { sendJson(res, 404, { ok: false, message: 'That room is not joined here.' }); return }
+      await proxyRoomRaw(res, room, url.searchParams.get('path') ?? '', settings.room, url.searchParams.get('download') === '1')
       return
     }
 
@@ -1946,7 +2278,7 @@ function startSurface(runtime, settings, localSecret) {
         sendJson(res, 403, { ok: false, code: 'forbidden', message: 'This link is no longer valid.' })
         return
       }
-      const body = await bodyOf(req)
+      const body = await readJsonBody(req, UPLOAD_BODY_LIMIT)
       if (body === undefined) {
         sendJson(res, 400, { ok: false, code: 'bad-json', message: 'Read the page again.' })
         return
@@ -1976,7 +2308,28 @@ function startSurface(runtime, settings, localSecret) {
         sendJson(res, 200, await runtime.previewFile(share.dir, body.path))
         return
       }
+      if (op === 'diff') {
+        sendJson(res, 200, await runtime.fileDiff(share.dir, body.path))
+        return
+      }
+      if (op === 'save') {
+        const result = await runtime.saveShareFile(share, identity, body.path, body)
+        sendJson(res, result.ok === true ? 200 : 400, result)
+        return
+      }
       sendJson(res, 400, { ok: false, code: 'bad-op', message: 'Unknown request.' })
+      return
+    }
+
+    if (path.startsWith(`${ROUTE_PREFIX}/raw/`) && (method === 'GET' || method === 'HEAD')) {
+      const shareId = path.slice(`${ROUTE_PREFIX}/raw/`.length)
+      const share = runtime.shareOf(shareId)
+      if (share === undefined) { sendJson(res, 404, { ok: false, message: 'This share ended.' }); return }
+      const token = url.searchParams.get('k') ?? ''
+      const guest = runtime.guestByToken(share, token)
+      const member = guest === undefined ? runtime.memberOf(share, token) : undefined
+      if (guest === undefined && member === undefined) { sendJson(res, 403, { ok: false, message: 'This link is no longer valid.' }); return }
+      await sendRawFile(res, share.dir, url.searchParams.get('path') ?? '', settings.room, url.searchParams.get('download') === '1')
       return
     }
 
@@ -2040,6 +2393,30 @@ function startSurface(runtime, settings, localSecret) {
       const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10)
       const chunk = await readChunk(located.path, offset, Number.parseInt(url.searchParams.get('limit') ?? '', 10) || undefined)
       sendJson(res, 200, { ok: true, ...chunk })
+      return
+    }
+
+    if (path === '/room/raw' && method === 'GET') {
+      const found = runtime.findMember(bearerToken(req))
+      if (found === undefined) { sendJson(res, 403, { ok: false, message: 'This member token is not valid any more.' }); return }
+      await sendRawFile(res, found.share.dir, url.searchParams.get('path') ?? '', settings.room, url.searchParams.get('download') === '1')
+      return
+    }
+
+    if (path === '/room/diff' && method === 'GET') {
+      const found = runtime.findMember(bearerToken(req))
+      if (found === undefined) { sendJson(res, 403, { ok: false, message: 'This member token is not valid any more.' }); return }
+      sendJson(res, 200, await runtime.fileDiff(found.share.dir, url.searchParams.get('path') ?? ''))
+      return
+    }
+
+    if (path === '/room/upload' && method === 'POST') {
+      const found = runtime.findMember(bearerToken(req))
+      if (found === undefined) { sendJson(res, 403, { ok: false, message: 'This member token is not valid any more.' }); return }
+      const body = await readJsonBody(req, UPLOAD_BODY_LIMIT)
+      if (body === undefined) { sendJson(res, 400, { ok: false, message: 'The upload body is not valid JSON.' }); return }
+      const result = await runtime.saveShareFile(found.share, { id: found.member.id, name: found.member.name }, body.path, body)
+      sendJson(res, result.ok === true ? 200 : 400, result)
       return
     }
 
@@ -2113,7 +2490,9 @@ function startSurface(runtime, settings, localSecret) {
 /** Owner operations shared by the admin page and the DSH routes. */
 async function adminOp(runtime, settings, op, url, req) {
   if (op === 'status') return runtime.status()
-  const body = op === 'history' || op === 'files' || op === 'file' ? {} : await readJsonBody(req)
+  const body = op === 'history' || op === 'files' || op === 'file' || op === 'diff'
+    ? {}
+    : await readJsonBody(req, op === 'save' ? UPLOAD_BODY_LIMIT : BODY_LIMIT)
   if (body === undefined) return { ok: false, message: 'The request body is not JSON.' }
 
   if (op === 'files') {
@@ -2126,6 +2505,16 @@ async function adminOp(runtime, settings, op, url, req) {
     const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
     if (share === undefined) return { ok: false, message: 'That share is gone.' }
     return runtime.previewFile(share.dir, url.searchParams.get('path') ?? '')
+  }
+  if (op === 'diff') {
+    const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    return runtime.fileDiff(share.dir, url.searchParams.get('path') ?? '')
+  }
+  if (op === 'save') {
+    const share = runtime.shareOf(String(body.shareId ?? ''))
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    return runtime.saveShareFile(share, { id: 'owner', name: String(body.name ?? '').trim() || 'Owner' }, body.path, body)
   }
   if (op === 'chat') {
     const share = runtime.shareOf(String(body.shareId ?? ''))
@@ -2187,11 +2576,14 @@ async function joinedOp(runtime, op, url, req) {
   if (op === 'list') return runtime.listRooms()
   if (op === 'files') return runtime.roomFiles(url.searchParams.get('roomId') ?? '')
   if (op === 'file') return runtime.roomFilePreview(url.searchParams.get('roomId') ?? '', url.searchParams.get('path') ?? '')
-  const body = await readJsonBody(req)
+  if (op === 'diff') return runtime.roomFileDiff(url.searchParams.get('roomId') ?? '', url.searchParams.get('path') ?? '')
+  const body = await readJsonBody(req, op === 'save' ? UPLOAD_BODY_LIMIT : BODY_LIMIT)
   if (body === undefined) return { ok: false, message: 'The request body is not JSON.' }
   if (op === 'join') return runtime.joinRoom(body)
   if (op === 'sync') return runtime.syncRoom(body.roomId)
   if (op === 'request') return runtime.requestRoom(body.roomId, body.text)
+  if (op === 'save') return runtime.saveJoinedFile(body.roomId, body)
+  if (op === 'push-local') return runtime.pushLocalFile(body.roomId, body.path, body.message)
   if (op === 'leave') return runtime.leaveRoom(body.roomId)
   return { ok: false, message: `Unknown participant operation: ${op}` }
 }
