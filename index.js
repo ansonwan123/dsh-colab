@@ -557,8 +557,36 @@ function guestLink(base, shareId, token) {
 /** Create the share runtime: storage, queue, agent driving, and git. */
 function createRuntime(ctx, settings, store) {
   const running = new Set()
+  const listeners = new Map()
   const started = Date.now()
   const originState = { base: undefined }
+
+  /** Subscribe to live chat/streaming events for one share. */
+  const subscribe = (shareId, listener) => {
+    let set = listeners.get(shareId)
+    if (set === undefined) {
+      set = new Set()
+      listeners.set(shareId, set)
+    }
+    set.add(listener)
+    return () => {
+      set.delete(listener)
+      if (set.size === 0) listeners.delete(shareId)
+    }
+  }
+
+  /** Broadcast one event to every live subscriber of a share. */
+  const emit = (shareId, event) => {
+    const set = listeners.get(shareId)
+    if (set === undefined) return
+    for (const listener of set) {
+      try {
+        listener(event)
+      } catch {
+        // Ignore broken client streams; close handler cleans them up.
+      }
+    }
+  }
 
   /** The session-controller service, or undefined when this profile has none. */
   const controller = () => ctx.get('sessionController')
@@ -676,6 +704,7 @@ function createRuntime(ctx, settings, store) {
     guestName: request.guestName,
     text: request.text,
     status: request.status,
+    activity: request.activity,
     createdAt: request.createdAt,
     reply: request.reply,
     error: guestErrorLine(request.error),
@@ -795,7 +824,9 @@ function createRuntime(ctx, settings, store) {
     request.status = 'running'
     request.startedAt = Date.now()
     request.error = undefined
+    request.activity = 'thinking'
     store.save()
+    emit(share.id, { type: 'state' })
 
     const identity = guestIdentity(request.guestName, request.guestId)
     let repo = settings.git ? await ensureRepo(share.dir) : undefined
@@ -806,12 +837,82 @@ function createRuntime(ctx, settings, store) {
     request.baseSha = repo?.head
     const preexisting = repo !== undefined ? commitDecision(await pendingChanges(share.dir)) : undefined
 
+    const followAbort = new AbortController()
+    let followTask = Promise.resolve()
+
     try {
       const opened = await ensureSession(share)
       const sessionId = opened.sessionId
       request.sessionId = sessionId
       const before = await readSessionState(service, sessionId)
       const afterSeq = typeof before?.cursor === 'number' ? before.cursor : 0
+
+      if (typeof service.follow === 'function') {
+        let stepText = ''
+        let lastEmit = 0
+        const pushDelta = (force = false) => {
+          const now = Date.now()
+          if (!force && now - lastEmit < 45) return
+          lastEmit = now
+          emit(share.id, {
+            type: 'delta',
+            id: request.id,
+            reply: request.reply ?? '',
+            activity: request.activity,
+          })
+        }
+        followTask = (async () => {
+          try {
+            const stream = service.follow(
+              { address: { kind: 'session', sessionId }, maxMessages: 1, assistantStream: true },
+              followAbort.signal,
+            )
+            for await (const frame of stream) {
+              if (followAbort.signal.aborted) break
+              if (frame?.type === 'assistant-stream' && isRecord(frame.frame)) {
+                const sub = frame.frame
+                if (sub.type === 'start') {
+                  stepText = ''
+                  request.activity = 'thinking'
+                  pushDelta(true)
+                } else if (sub.type === 'chunk' && isRecord(sub.chunk)) {
+                  const chunk = sub.chunk
+                  if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+                    stepText += chunk.text
+                    request.reply = stepText
+                    request.activity = 'writing'
+                    pushDelta(false)
+                  } else if (chunk.type === 'reasoning-delta') {
+                    if (request.activity !== 'thinking') {
+                      request.activity = 'thinking'
+                      pushDelta(true)
+                    }
+                  } else if (chunk.type === 'tool-call-delta' && typeof chunk.name === 'string' && chunk.name !== '') {
+                    const label = `tool:${chunk.name}`
+                    if (request.activity !== label) {
+                      request.activity = label
+                      pushDelta(true)
+                    }
+                  }
+                } else if (sub.type === 'end') {
+                  pushDelta(true)
+                }
+              } else if (frame?.type === 'event' && isRecord(frame.event) && frame.event.type === 'assistant/message') {
+                if (typeof frame.event.seq === 'number' && frame.event.seq > afterSeq) {
+                  const text = assistantText(frame)
+                  if (text !== undefined && text !== '') {
+                    request.reply = text
+                    pushDelta(true)
+                  }
+                }
+              }
+            }
+          } catch {
+            // Stream closed or host aborted; waitForTurn owns completion.
+          }
+        })()
+      }
+
       await service.prompt(
         {
           requestId: `colab_${request.id}`,
@@ -828,7 +929,8 @@ function createRuntime(ctx, settings, store) {
       const turn = typeof service.wait === 'function'
         ? await waitForTurn(service, sessionId, afterSeq, deadline)
         : await pollTurn(service, sessionId, afterSeq, deadline)
-      request.reply = turn.text !== '' ? turn.text : '（The agent finished this step without a text answer.)'
+      const finalText = turn.text !== '' ? turn.text : (typeof request.reply === 'string' ? request.reply : '')
+      request.reply = finalText !== '' ? finalText : '（The agent finished this step without a text answer.)'
       if (turn.ok !== true) {
         request.status = 'failed'
         request.error = 'The turn did not finish before the deadline.'
@@ -841,6 +943,10 @@ function createRuntime(ctx, settings, store) {
     } catch (error) {
       request.status = 'failed'
       request.error = messageOf(error)
+    } finally {
+      followAbort.abort()
+      await followTask.catch(() => {})
+      request.activity = undefined
     }
 
     if (settings.git && repo !== undefined) {
@@ -861,6 +967,7 @@ function createRuntime(ctx, settings, store) {
     }
     request.finishedAt = Date.now()
     store.save()
+    emit(share.id, { type: 'state' })
   }
 
   /** Answer the queue of one share, one request at a time. */
@@ -940,6 +1047,7 @@ function createRuntime(ctx, settings, store) {
     share.requests.push(request)
     if (share.requests.length > REQUEST_HISTORY) share.requests.splice(0, share.requests.length - REQUEST_HISTORY)
     store.save()
+    emit(share.id, { type: 'state' })
     void pump(share.id).catch(error => console.warn(`[colab] queue failed: ${messageOf(error)}`))
     return { ok: true, request }
   }
@@ -1221,6 +1329,76 @@ function createRuntime(ctx, settings, store) {
     return peerJson(`${room.host}/room/request`, { method: 'POST', body: { text } }, room.token)
   }
 
+  /** Remove one joined room from local state without touching its files. */
+  const leaveRoom = (roomId) => {
+    const key = String(roomId ?? '')
+    if (joined.rooms[key] === undefined) return { ok: false, message: 'That room is not joined here.' }
+    delete joined.rooms[key]
+    saveJoined()
+    return { ok: true }
+  }
+
+  /** Read a bounded text preview of one regular file inside a directory. */
+  const previewFile = async (dir, relative) => {
+    const located = await resolveShareFile(dir, String(relative ?? ''), settings.room)
+    if (located === undefined) return { ok: false, message: 'No such file in this folder.' }
+    const limit = 128 * 1024
+    const chunk = await readChunk(located.path, 0, limit)
+    const buffer = Buffer.from(chunk.base64, 'base64')
+    const sample = buffer.subarray(0, Math.min(buffer.length, 4096))
+    const binary = sample.includes(0)
+    return {
+      ok: true,
+      path: String(relative),
+      size: chunk.size,
+      bytesText: bytesText(chunk.size),
+      binary,
+      truncated: !chunk.eof,
+      text: binary ? '' : buffer.toString('utf8'),
+    }
+  }
+
+  /** List files in one joined room (host manifest first, local directory fallback). */
+  const roomFiles = async (roomId) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    try {
+      const manifest = await peerJson(`${room.host}/room/manifest`, { method: 'GET' }, room.token)
+      return { ok: true, source: 'host', files: manifest.files ?? [], totalBytes: manifest.totalBytes ?? 0, bytesText: bytesText(manifest.totalBytes ?? 0) }
+    } catch {
+      const local = await buildManifest(room.dir, settings.room)
+      return { ok: true, source: 'local', files: local.files, totalBytes: local.totalBytes, bytesText: bytesText(local.totalBytes) }
+    }
+  }
+
+  /** Preview one file in a joined room (from host, falling back to local copy). */
+  const roomFilePreview = async (roomId, relative) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    const rel = String(relative ?? '')
+    if (ignoredRelative(rel)) return { ok: false, message: 'That path is not previewable.' }
+    try {
+      const url = `${room.host}/room/file?path=${encodeURIComponent(rel)}&offset=0&limit=${String(128 * 1024)}`
+      const chunk = await peerJson(url, { method: 'GET' }, room.token, 256 * 1024)
+      const buffer = Buffer.from(String(chunk.base64 ?? ''), 'base64')
+      const binary = buffer.subarray(0, Math.min(buffer.length, 4096)).includes(0)
+      return {
+        ok: true,
+        path: rel,
+        size: chunk.size ?? buffer.length,
+        bytesText: bytesText(chunk.size ?? buffer.length),
+        binary,
+        truncated: chunk.eof !== true,
+        text: binary ? '' : buffer.toString('utf8'),
+      }
+    } catch {
+      return previewFile(room.dir, rel)
+    }
+  }
+
+  /** Look up one joined room record by id. */
+  const joinedRoomOf = (roomId) => joined.rooms[String(roomId ?? '')]
+
   /** Resolve one room bearer token to its share and member. */
   const findMember = (token) => {
     for (const share of Object.values(store.state.shares ?? {})) {
@@ -1249,6 +1427,14 @@ function createRuntime(ctx, settings, store) {
     listRooms,
     syncRoom,
     requestRoom,
+    leaveRoom,
+    roomFiles,
+    roomFilePreview,
+    joinedRoomOf,
+    previewFile,
+    subscribe,
+    emit,
+    chatMessage,
     findMember,
     shareView,
     logCommits,
@@ -1447,7 +1633,7 @@ function registerRoutes(ctx, runtime, settings) {
           ok: true,
           share: { label: share.label, paused: share.paused === true },
           guest: { name: guest.name },
-          requests: (share.requests ?? []).slice(-80).map(chatMessage),
+          requests: (share.requests ?? []).slice(-80).map(runtime.chatMessage),
         })
         return
       }
@@ -1456,9 +1642,123 @@ function registerRoutes(ctx, runtime, settings) {
         sendJson(res, result.ok === true ? 200 : 409, result)
         return
       }
+      if (op === 'files') {
+        const manifest = await buildManifest(share.dir, settings.room)
+        sendJson(res, 200, { ok: true, files: manifest.files, totalBytes: manifest.totalBytes, bytesText: bytesText(manifest.totalBytes) })
+        return
+      }
+      if (op === 'file') {
+        sendJson(res, 200, await runtime.previewFile(share.dir, body.path))
+        return
+      }
       sendJson(res, 400, { ok: false, code: 'bad-op', message: 'Unknown request.' })
     },
   }), 'dsh-colab: guest api route')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: `${ROUTE_PREFIX}/s`,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { allow: 'GET' })
+        res.end()
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://placeholder')
+      const shareId = url.pathname.slice(`${ROUTE_PREFIX}/s/`.length)
+      const share = runtime.shareOf(shareId)
+      if (share === undefined) {
+        sendJson(res, 404, { ok: false, code: 'no-share', message: 'This share ended.' })
+        return
+      }
+      const guest = runtime.guestByToken(share, url.searchParams.get('k') ?? '')
+      if (guest === undefined) {
+        sendJson(res, 403, { ok: false, code: 'forbidden', message: 'This link is no longer valid.' })
+        return
+      }
+      openSse(req, res, runtime, share.id, () => ({
+        ok: true,
+        share: { label: share.label, paused: share.paused === true },
+        guest: { name: guest.name },
+        requests: (share.requests ?? []).slice(-80).map(runtime.chatMessage),
+      }))
+    },
+  }), 'dsh-colab: guest sse route')
+}
+
+/** Stream live chat state and token deltas over Server-Sent Events. */
+function openSse(req, res, runtime, shareId, buildState) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'connection': 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  const writeEvent = (name, payload) => {
+    if (res.writableEnded || res.destroyed) return
+    res.write(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`)
+  }
+  writeEvent('state', buildState())
+  const unsubscribe = runtime.subscribe(shareId, (event) => {
+    if (event.type === 'delta') {
+      writeEvent('delta', event)
+    } else {
+      writeEvent('state', buildState())
+    }
+  })
+  const heartbeat = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return
+    res.write(': ping\n\n')
+  }, 20000)
+  const close = () => {
+    clearInterval(heartbeat)
+    unsubscribe()
+  }
+  req.on('close', close)
+  res.on('close', close)
+}
+
+/** Proxy a remote host's /room/events SSE stream to the local participant browser. */
+async function proxyRoomEvents(req, res, room) {
+  const abort = new AbortController()
+  req.on('close', () => abort.abort())
+  let upstream
+  try {
+    upstream = await fetch(`${room.host}/room/events`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${room.token}`, accept: 'text/event-stream' },
+      redirect: 'error',
+      signal: abort.signal,
+    })
+  } catch (error) {
+    if (!res.headersSent) sendJson(res, 502, { ok: false, message: messageOf(error) })
+    return
+  }
+  if (!upstream.ok || !upstream.body) {
+    if (!res.headersSent) sendJson(res, upstream.status || 502, { ok: false, message: `Host stream answered HTTP ${String(upstream.status)}.` })
+    return
+  }
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'connection': 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  const reader = upstream.body.getReader()
+  try {
+    for (;;) {
+      const step = await reader.read()
+      if (step.done) break
+      if (res.writableEnded || res.destroyed) break
+      res.write(Buffer.from(step.value))
+    }
+  } catch {
+    // Client disconnected or upstream closed.
+  } finally {
+    await reader.cancel().catch(() => {})
+    if (!res.writableEnded) res.end()
+  }
 }
 
 /** Whether a socket address is this machine's loopback. */
@@ -1556,6 +1856,19 @@ function startSurface(runtime, settings, localSecret) {
         return
       }
       const op = path.slice('/admin/api/'.length)
+      if (op === 'events' && method === 'GET') {
+        const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
+        if (share === undefined) {
+          sendJson(res, 404, { ok: false, message: 'That share is gone.' })
+          return
+        }
+        openSse(req, res, runtime, share.id, () => ({
+          ok: true,
+          share: { id: share.id, label: share.label, paused: share.paused === true },
+          requests: (share.requests ?? []).slice(-80).map(runtime.chatMessage),
+        }))
+        return
+      }
       try {
         sendJson(res, 200, await adminOp(runtime, settings, op, url, req))
       } catch (error) {
@@ -1579,6 +1892,15 @@ function startSurface(runtime, settings, localSecret) {
         return
       }
       const op = path.slice('/joined/api/'.length)
+      if (op === 'events' && method === 'GET') {
+        const room = runtime.joinedRoomOf(url.searchParams.get('roomId') ?? '')
+        if (room === undefined) {
+          sendJson(res, 404, { ok: false, message: 'That room is not joined here.' })
+          return
+        }
+        await proxyRoomEvents(req, res, room)
+        return
+      }
       try {
         sendJson(res, 200, await joinedOp(runtime, op, url, req))
       } catch (error) {
@@ -1636,7 +1958,7 @@ function startSurface(runtime, settings, localSecret) {
           ok: true,
           share: { label: share.label, paused: share.paused === true },
           guest: { name: identity.name },
-          requests: (share.requests ?? []).slice(-80).map(chatMessage),
+          requests: (share.requests ?? []).slice(-80).map(runtime.chatMessage),
         })
         return
       }
@@ -1645,7 +1967,40 @@ function startSurface(runtime, settings, localSecret) {
         sendJson(res, result.ok === true ? 200 : 409, result)
         return
       }
+      if (op === 'files') {
+        const manifest = await buildManifest(share.dir, settings.room)
+        sendJson(res, 200, { ok: true, files: manifest.files, totalBytes: manifest.totalBytes, bytesText: bytesText(manifest.totalBytes) })
+        return
+      }
+      if (op === 'file') {
+        sendJson(res, 200, await runtime.previewFile(share.dir, body.path))
+        return
+      }
       sendJson(res, 400, { ok: false, code: 'bad-op', message: 'Unknown request.' })
+      return
+    }
+
+    if (path.startsWith(`${ROUTE_PREFIX}/s/`) && method === 'GET') {
+      const shareId = path.slice(`${ROUTE_PREFIX}/s/`.length)
+      const share = runtime.shareOf(shareId)
+      if (share === undefined) {
+        sendJson(res, 404, { ok: false, code: 'no-share', message: 'This share ended.' })
+        return
+      }
+      const token = url.searchParams.get('k') ?? ''
+      const guest = runtime.guestByToken(share, token)
+      const member = guest === undefined ? runtime.memberOf(share, token) : undefined
+      if (guest === undefined && member === undefined) {
+        sendJson(res, 403, { ok: false, code: 'forbidden', message: 'This link is no longer valid.' })
+        return
+      }
+      const identity = guest !== undefined ? guest : { id: member.id, name: member.name }
+      openSse(req, res, runtime, share.id, () => ({
+        ok: true,
+        share: { label: share.label, paused: share.paused === true },
+        guest: { name: identity.name },
+        requests: (share.requests ?? []).slice(-80).map(runtime.chatMessage),
+      }))
       return
     }
 
@@ -1695,6 +2050,16 @@ function startSurface(runtime, settings, localSecret) {
         return
       }
       sendJson(res, 200, runtime.roomState(found.share, found.member))
+      return
+    }
+
+    if (path === '/room/events' && method === 'GET') {
+      const found = runtime.findMember(bearerToken(req))
+      if (found === undefined) {
+        sendJson(res, 403, { ok: false, message: 'This member token is not valid any more.' })
+        return
+      }
+      openSse(req, res, runtime, found.share.id, () => runtime.roomState(found.share, found.member))
       return
     }
 
@@ -1748,8 +2113,26 @@ function startSurface(runtime, settings, localSecret) {
 /** Owner operations shared by the admin page and the DSH routes. */
 async function adminOp(runtime, settings, op, url, req) {
   if (op === 'status') return runtime.status()
-  const body = op === 'history' ? {} : await readJsonBody(req)
+  const body = op === 'history' || op === 'files' || op === 'file' ? {} : await readJsonBody(req)
   if (body === undefined) return { ok: false, message: 'The request body is not JSON.' }
+
+  if (op === 'files') {
+    const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    const manifest = await buildManifest(share.dir, settings.room)
+    return { ok: true, files: manifest.files, totalBytes: manifest.totalBytes, bytesText: bytesText(manifest.totalBytes) }
+  }
+  if (op === 'file') {
+    const share = runtime.shareOf(url.searchParams.get('shareId') ?? '')
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    return runtime.previewFile(share.dir, url.searchParams.get('path') ?? '')
+  }
+  if (op === 'chat') {
+    const share = runtime.shareOf(String(body.shareId ?? ''))
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    const ownerName = String(body.name ?? '').trim().slice(0, 60) || 'Owner'
+    return runtime.submit(share, { id: 'owner', name: ownerName }, body.text)
+  }
 
   if (op === 'share') {
     const created = runtime.createShare(body.dir, body.label, body.guestName)
@@ -1802,11 +2185,14 @@ async function adminOp(runtime, settings, op, url, req) {
 /** Participant operations behind the join page. */
 async function joinedOp(runtime, op, url, req) {
   if (op === 'list') return runtime.listRooms()
+  if (op === 'files') return runtime.roomFiles(url.searchParams.get('roomId') ?? '')
+  if (op === 'file') return runtime.roomFilePreview(url.searchParams.get('roomId') ?? '', url.searchParams.get('path') ?? '')
   const body = await readJsonBody(req)
   if (body === undefined) return { ok: false, message: 'The request body is not JSON.' }
   if (op === 'join') return runtime.joinRoom(body)
   if (op === 'sync') return runtime.syncRoom(body.roomId)
   if (op === 'request') return runtime.requestRoom(body.roomId, body.text)
+  if (op === 'leave') return runtime.leaveRoom(body.roomId)
   return { ok: false, message: `Unknown participant operation: ${op}` }
 }
 

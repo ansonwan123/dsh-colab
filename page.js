@@ -1,9 +1,9 @@
 /**
- * The guest page of dsh-colab.
+ * The guest workspace of dsh-colab.
  *
- * One self-contained document: no external stylesheet, script, or font. The
- * page talks to its share's guest API only (a token-scoped `POST` under
- * `/colab/x/<shareId>`), so a guest needs no DSH account, cookie, or install.
+ * Self-contained Google Drive–style page: shared folder file list on the left,
+ * live streaming AI chat on the right. Talks only to `/colab/x/<id>` and
+ * `/colab/s/<id>` using the link's token.
  *
  * @module dsh-colab/page
  */
@@ -22,6 +22,7 @@ function noticePage(title, detail) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>${escapeHtml(title)}</title>
 <style>
   :root { color-scheme: light dark; }
@@ -36,7 +37,7 @@ function noticePage(title, detail) {
 }
 
 /**
- * Render the guest page.
+ * Render the guest workspace.
  * @param input - share, guest, API path, and token, or one of the failure flags.
  * @returns one complete HTML document.
  */
@@ -49,8 +50,10 @@ export function guestPage(input) {
   }
   const share = input.share
   const guest = input.guest
+  const ssePath = input.apiPath.replace('/x/', '/s/')
   const boot = JSON.stringify({
     api: input.apiPath,
+    sse: ssePath,
     token: input.token,
     label: share.label,
     paused: share.paused === true,
@@ -63,124 +66,215 @@ export function guestPage(input) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>${escapeHtml(share.label)} · shared with DSH</title>
+<title>${escapeHtml(share.label)} · DSH Colab</title>
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f6f7f9;
+    --bg: #f8f9fa;
+    --side: #f1f3f4;
     --card: #ffffff;
-    --text: #16181d;
-    --muted: #6b7280;
-    --line: rgba(0,0,0,.09);
-    --accent: #16181d;
+    --text: #1f1f1f;
+    --muted: #5f6368;
+    --line: rgba(0,0,0,.10);
+    --hover: rgba(0,0,0,.045);
+    --accent: #1a73e8;
     --accent-text: #ffffff;
-    --ok: #0f7b46;
-    --ok-bg: rgba(15,123,70,.10);
+    --mine: #1a73e8;
+    --mine-text: #ffffff;
+    --code: rgba(0,0,0,.055);
+    --ok: #137333;
+    --ok-bg: rgba(19,115,51,.10);
     --warn: #8a5a00;
     --warn-bg: rgba(138,90,0,.10);
-    --bad: #b42318;
-    --bad-bg: rgba(180,35,24,.10);
-    --code: rgba(0,0,0,.05);
+    --bad: #c5221f;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0e0f12;
-      --card: #17191d;
-      --text: #f2f3f5;
-      --muted: #9aa0aa;
+      --bg: #131314;
+      --side: #1b1c1d;
+      --card: #1e1f20;
+      --text: #e3e3e3;
+      --muted: #9aa0a6;
       --line: rgba(255,255,255,.10);
-      --accent: #f9fafb;
-      --accent-text: #111214;
-      --ok: #6ee7a8;
-      --ok-bg: rgba(110,231,168,.12);
+      --hover: rgba(255,255,255,.06);
+      --accent: #8ab4f8;
+      --accent-text: #0b1929;
+      --mine: #2a56c6;
+      --mine-text: #f8faff;
+      --code: rgba(255,255,255,.08);
+      --ok: #81c995;
+      --ok-bg: rgba(129,201,149,.14);
       --warn: #f2c14e;
       --warn-bg: rgba(242,193,78,.12);
-      --bad: #fca5a5;
-      --bad-bg: rgba(252,165,165,.12);
-      --code: rgba(255,255,255,.06);
+      --bad: #f28b82;
     }
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
-  .shell { max-width: 760px; margin: 0 auto; padding: 28px 20px 140px; }
-  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
-  h1 { font-size: 19px; margin: 0; letter-spacing: -.01em; }
-  .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--code); color: var(--muted); }
-  .sub { color: var(--muted); font-size: 13px; margin: 0 0 22px; }
-  .thread { display: flex; flex-direction: column; gap: 10px; }
-  .empty { color: var(--muted); font-size: 14px; padding: 28px 0; text-align: center; }
-  .msg { max-width: 86%; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 10px 14px; }
-  .msg.mine { align-self: flex-end; background: var(--accent); color: var(--accent-text); border-color: transparent; }
-  .msg.agent, .msg.them { align-self: flex-start; }
-  .msg.mine .who, .msg.mine .meta, .msg.mine .chip { color: inherit; opacity: .8; }
-  .who { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-  .chip { font-size: 11px; line-height: 1; padding: 4px 7px; border-radius: 999px; border: 1px solid transparent; }
-  .chip.queued, .chip.running { background: var(--warn-bg); color: var(--warn); }
-  .chip.done { background: var(--ok-bg); color: var(--ok); }
-  .chip.failed, .chip.needs-owner { background: var(--bad-bg); color: var(--bad); }
-  .text { white-space: pre-wrap; word-break: break-word; }
-  .reply { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); white-space: pre-wrap; word-break: break-word; }
-  .meta { margin-top: 10px; display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); align-items: center; }
-  code { font: 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code); padding: 3px 6px; border-radius: 6px; }
+  .app { display: flex; height: 100vh; width: 100vw; }
+  .side {
+    width: 264px; flex: 0 0 264px; background: var(--side); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .brand { padding: 16px 16px 8px; font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--accent); }
+  .sec-title {
+    font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+    color: var(--muted); padding: 10px 16px 6px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .file-search { padding: 0 12px 6px; }
+  .file-search input {
+    width: 100%; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); font: 12px/1.3 inherit; outline: none;
+  }
+  .file-list { flex: 1 1 auto; overflow-y: auto; padding: 0 8px 12px; }
+  .file-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; font-size: 12.5px; }
+  .file-item:hover { background: var(--hover); }
+  .ftype { font: 600 9.5px/1 ui-monospace, Menlo, Consolas, monospace; padding: 3px 5px; border-radius: 5px; background: var(--code); color: var(--muted); text-transform: uppercase; }
+  .ftype.doc { background: rgba(26,115,232,.14); color: var(--accent); }
+  .ftype.xls { background: var(--ok-bg); color: var(--ok); }
+  .ftype.ppt { background: rgba(234,134,0,.15); color: #d97706; }
+  .fname { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fsize { font-size: 11px; color: var(--muted); }
+
+  .main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative; }
+  .topbar {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--card);
+  }
+  h1 { font-size: 16px; margin: 0; }
+  .pill { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; background: var(--code); color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+  .pill.live { background: var(--ok-bg); color: var(--ok); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--ok); }
+  .banner { margin: 10px 20px 0; padding: 9px 13px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); font-size: 12.5px; display: none; }
+  .banner.show { display: block; }
+
+  .stream { flex: 1 1 auto; overflow-y: auto; padding: 20px 20px 24px; }
+  .stream-inner { max-width: 800px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
+  .turn { display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 84%; border-radius: 16px; padding: 10px 14px; word-break: break-word; }
+  .msg.mine { align-self: flex-end; background: var(--mine); color: var(--mine-text); border-bottom-right-radius: 4px; }
+  .msg.them, .msg.agent { align-self: flex-start; background: var(--card); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .msg.agent { max-width: 92%; }
+  .who { font-size: 11px; opacity: .72; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+  .body { white-space: pre-wrap; }
+  .md p { margin: 0 0 8px; }
+  .md p:last-child { margin-bottom: 0; }
+  .md ul { margin: 4px 0 8px; padding-left: 20px; }
+  .md h3 { font-size: 14.5px; margin: 8px 0 4px; }
+  .md code { font: 12px/1.35 ui-monospace, Menlo, Consolas, monospace; background: var(--code); padding: 2px 5px; border-radius: 5px; }
+  .md pre { margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: var(--code); overflow-x: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+  .md pre code { background: none; padding: 0; }
+  .cursor { display: inline-block; width: 7px; height: 14px; background: var(--accent); margin-left: 2px; vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
+  @keyframes blink { to { opacity: 0; } }
+  .activity { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+  .meta { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); display: flex; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); align-items: center; }
+  .meta code { font: 11.5px/1 ui-monospace, Menlo, Consolas, monospace; background: var(--code); padding: 3px 6px; border-radius: 5px; }
   .error { color: var(--bad); }
+
+  .jump-btn {
+    position: absolute; right: 26px; bottom: 104px; z-index: 15;
+    padding: 7px 13px; border-radius: 999px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); font: 500 12px/1 inherit; cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0,0,0,.15); display: none;
+  }
+  .jump-btn.show { display: inline-flex; }
+
+  .composer-wrap { flex: 0 0 auto; padding: 10px 20px 16px; border-top: 1px solid var(--line); background: var(--bg); }
   .composer {
-    position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
-    background: linear-gradient(to top, var(--bg) 70%, transparent);
+    max-width: 800px; margin: 0 auto; background: var(--card); border: 1px solid var(--line);
+    border-radius: 16px; padding: 8px 10px 8px 14px; display: flex; align-items: flex-end; gap: 10px;
   }
-  .composer-inner { max-width: 760px; margin: 0 auto; background: var(--card); border: 1px solid var(--line);
-    border-radius: 16px; padding: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.08); }
+  .composer:focus-within { border-color: var(--accent); }
   textarea {
-    width: 100%; border: 0; outline: 0; resize: none; background: transparent; color: var(--text);
-    font: inherit; min-height: 52px; max-height: 220px; padding: 4px 6px;
+    flex: 1 1 auto; border: 0; outline: 0; resize: none; background: transparent; color: var(--text);
+    font: 14px/1.5 inherit; min-height: 24px; max-height: 180px; padding: 4px 0;
   }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 4px 0; }
-  .hint { font-size: 12px; color: var(--muted); }
-  button {
-    border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text);
-    font: 600 14px/1 inherit; padding: 10px 18px; cursor: pointer;
+  button.btn {
+    padding: 7px 14px; border-radius: 9px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); font: 500 13px/1.1 inherit; cursor: pointer;
   }
-  button:disabled { opacity: .45; cursor: default; }
-  .banner { margin: 0 0 16px; padding: 10px 14px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+  button.btn.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  button.btn:disabled { opacity: .45; cursor: default; }
+  .hint { max-width: 800px; margin: 5px auto 0; font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: none; align-items: center; justify-content: center; padding: 20px; }
+  .backdrop.open { display: flex; }
+  .modal { width: 100%; max-width: 740px; max-height: 82vh; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px; display: flex; flex-direction: column; }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .modal-head h3 { margin: 0; font-size: 15px; }
+  .preview-body { flex: 1 1 auto; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 14px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  @media (max-width: 780px) { .side { display: none; } }
 </style>
 </head>
 <body>
-<div class="shell">
-  <header>
-    <h1 id="title">${escapeHtml(share.label)}</h1>
-    <span class="tag" id="mode">${share.paused === true ? 'paused' : 'shared folder'}</span>
-  </header>
-  <p class="sub">Signed in as <strong>${escapeHtml(guest.name)}</strong>. This is the room chat. Everyone here sees the same conversation, and the DSH agent keeps the context.</p>
-  <div id="banner"></div>
-  <div class="thread" id="thread"><div class="empty">Nothing yet — describe what you need below.</div></div>
-</div>
-<div class="composer">
-  <div class="composer-inner">
-    <textarea id="input" placeholder="Message the room…" rows="2"></textarea>
-    <div class="row">
-      <span class="hint"><span id="count">0</span>/4000 · Ctrl + Enter to send</span>
-      <button id="send" type="button">Send</button>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><span class="brand-dot"></span><span>DSH Colab</span></div>
+    <div class="sec-title"><span>Shared files</span><button class="btn" id="refreshFiles" type="button" style="padding:2px 7px;font-size:11px">Refresh</button></div>
+    <div class="file-search"><input id="fileFilter" placeholder="Filter files…"></div>
+    <div class="file-list" id="fileList"><div style="padding:8px;font-size:12px;color:var(--muted)">Loading…</div></div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <h1 id="title">${escapeHtml(share.label)}</h1>
+      <span class="pill" id="mode">${share.paused === true ? 'paused' : 'shared folder'}</span>
+      <span class="pill" id="livePill"><span class="dot" id="liveDot"></span><span id="liveText">Connecting…</span></span>
+      <span class="pill" style="margin-left:auto">Signed in as <strong>${escapeHtml(guest.name)}</strong></span>
     </div>
+    <div class="banner" id="banner"></div>
+    <div class="stream" id="stream">
+      <div class="stream-inner" id="thread"><div class="empty">No messages yet. Say hello below.</div></div>
+    </div>
+    <button class="jump-btn" id="jumpBtn" type="button">↓ Latest messages</button>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input" placeholder="Message the room… (Enter to send, Shift+Enter for newline)" rows="1"></textarea>
+        <button class="btn primary" id="send" type="button">Send</button>
+      </div>
+      <div class="hint">
+        <span>Live streaming replies · file changes become git commits</span>
+        <span><span id="count">0</span> / 4000</span>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="backdrop" id="previewModal">
+  <div class="modal">
+    <div class="modal-head"><h3 id="previewTitle">Preview</h3><button class="btn" id="closePreview" type="button">Close</button></div>
+    <div id="previewMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
+    <pre class="preview-body" id="previewBody"></pre>
   </div>
 </div>
+
 <script>
 (function () {
   'use strict'
   var boot = ${boot}
-  var thread = document.getElementById('thread')
-  var input = document.getElementById('input')
-  var send = document.getElementById('send')
-  var count = document.getElementById('count')
-  var banner = document.getElementById('banner')
-  var mode = document.getElementById('mode')
+  var $ = function (id) { return document.getElementById(id) }
   var requests = []
+  var optimistic = []
+  var files = []
   var sending = false
-  var timer = null
-  var lastError = ''
+  var es = null
+  var pollTimer = null
+
+  function esc(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  }
 
   function api(op, extra) {
     var body = Object.assign({ op: op }, extra || {})
@@ -191,158 +285,304 @@ export function guestPage(input) {
       credentials: 'omit'
     }).then(function (response) {
       return response.json().then(function (value) {
-        if (!response.ok || value.ok === false) {
-          var error = new Error(value && value.message ? value.message : 'HTTP ' + response.status)
-          error.code = value && value.code
-          throw error
-        }
+        if (!response.ok || value.ok === false) throw new Error(value && value.message ? value.message : 'HTTP ' + response.status)
         return value
       })
     })
   }
 
-  function when(ms) {
-    if (!ms) return ''
-    var delta = Math.max(0, Date.now() - ms)
-    if (delta < 60000) return Math.round(delta / 1000) + 's ago'
-    if (delta < 3600000) return Math.round(delta / 60000) + 'm ago'
-    return Math.round(delta / 3600000) + 'h ago'
+  function inlineMd(line) {
+    var s = esc(line)
+    s = s.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, '$1')
+    s = s.replace(/\`([^\`]+)\`/g, '<code>$1</code>')
+    s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
+    return s
   }
 
-  function chip(status) {
-    var labels = { queued: 'queued', running: 'agent working…', done: 'answered', failed: 'failed', 'needs-owner': 'owner input needed' }
-    var label = labels[status] || 'unknown'
-    var cls = labels[status] ? status : 'failed'
-    return '<span class="chip ' + cls + '">' + label + '</span>'
-  }
-
-  function render() {
-    if (!requests.length) {
-      thread.innerHTML = '<div class="empty">No messages yet. Say hello below.</div>'
-      return
-    }
-    var stick = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
-    var html = ''
-    for (var i = 0; i < requests.length; i += 1) {
-      var item = requests[i]
-      var mine = item.guestName === boot.guest
-      html += '<div class="msg ' + (mine ? 'mine' : 'them') + '"><div class="who"><strong>' + escape(item.guestName || 'guest') + '</strong>' + chip(item.status) + '<span>' + when(item.createdAt) + '</span></div>'
-      html += '<div class="text">' + escape(item.text) + '</div></div>'
-      if (item.reply || item.error || item.status === 'queued' || item.status === 'running') {
-        html += '<div class="msg agent"><div class="who"><strong>DSH</strong></div>'
-        if (item.reply) html += '<div class="text">' + escape(plain(item.reply)) + '</div>'
-        var meta = ''
-        if (item.commit && item.commit.short) {
-          meta += '<code>' + escape(item.commit.short) + '</code><span>' + escape(String(item.commit.files || 0)) + ' file(s), +' + escape(String(item.commit.insertions || 0)) + ' −' + escape(String(item.commit.deletions || 0)) + '</span>'
-        }
-        if (item.error) meta += '<span class="error">' + escape(item.error) + '</span>'
-        if (item.commitError) meta += '<span class="error">commit failed: ' + escape(item.commitError) + '</span>'
-        if (item.status === 'queued' || item.status === 'running') meta += '<span>agent working…</span>'
-        if (meta) html += '<div class="meta">' + meta + '</div>'
-        html += '</div>'
-      }
-    }
-    thread.innerHTML = html
-    if (stick) window.scrollTo(0, document.body.scrollHeight)
-  }
-
-  function escape(value) {
-    return String(value == null ? '' : value)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-  }
-
-  /** Guest replies are plain text: keep a markdown link's label only. */
-  function plain(value) {
-    var text = String(value == null ? '' : value)
+  function renderMd(raw) {
+    var text = String(raw == null ? '' : raw).replace(/\\r\\n/g, '\\n')
+    var blocks = text.split('\`\`\`')
     var out = ''
-    for (var i = 0; i < text.length; i += 1) {
-      if (text.charAt(i) === '[') {
-        var close = text.indexOf(']', i + 1)
-        if (close > i + 1 && text.charAt(close + 1) === '(') {
-          var end = text.indexOf(')', close + 2)
-          if (end > close) {
-            out += text.slice(i + 1, close)
-            i = end
-            continue
-          }
-        }
+    for (var i = 0; i < blocks.length; i += 1) {
+      if (i % 2 === 1) {
+        out += '<pre><code>' + esc(blocks[i].replace(/^[a-zA-Z0-9_-]*\\n/, '')) + '</code></pre>'
+        continue
       }
-      out += text.charAt(i)
+      var lines = blocks[i].split('\\n')
+      var inList = false
+      for (var j = 0; j < lines.length; j += 1) {
+        var line = lines[j]
+        var lm = /^\\s*[-*•]\\s+(.*)$/.exec(line)
+        if (lm) {
+          if (!inList) { out += '<ul>'; inList = true }
+          out += '<li>' + inlineMd(lm[1]) + '</li>'
+          continue
+        }
+        if (inList) { out += '</ul>'; inList = false }
+        var hm = /^#{1,3}\\s+(.*)$/.exec(line)
+        if (hm) out += '<h3>' + inlineMd(hm[1]) + '</h3>'
+        else if (line.trim() !== '') out += '<p>' + inlineMd(line) + '</p>'
+      }
+      if (inList) out += '</ul>'
     }
     return out
   }
 
-  function setBanner(text) {
-    if (text === lastError) return
-    lastError = text
-    banner.innerHTML = text ? '<div class="banner">' + escape(text) + '</div>' : ''
+  function activityText(activity, status) {
+    if (activity && activity.indexOf('tool:') === 0) return 'Using ' + activity.slice(5) + '…'
+    if (activity === 'writing') return 'Writing…'
+    if (activity === 'thinking') return 'Thinking…'
+    if (status === 'queued') return 'Queued…'
+    return 'Working…'
   }
 
-  function schedule(ms) {
-    clearTimeout(timer)
-    timer = setTimeout(refresh, ms)
+  function bytesText(b) {
+    b = Number(b) || 0
+    if (b < 1024) return b + ' B'
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB'
+    return (b / 1024 / 1024).toFixed(1) + ' MB'
   }
 
-  function busy() {
-    for (var i = 0; i < requests.length; i += 1) {
-      if (requests[i].status === 'queued' || requests[i].status === 'running') return true
+  function fileBadge(path) {
+    var dot = path.lastIndexOf('.')
+    var ext = dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
+    if (ext === 'docx' || ext === 'doc') return { cls: 'doc', label: ext }
+    if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') return { cls: 'xls', label: ext }
+    if (ext === 'pptx' || ext === 'ppt') return { cls: 'ppt', label: ext }
+    return { cls: '', label: (ext || 'file').slice(0, 4) }
+  }
+
+  function nearBottom() {
+    var el = $('stream')
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 110
+  }
+
+  function scrollBottom(force) {
+    var el = $('stream')
+    if (force || nearBottom()) {
+      el.scrollTop = el.scrollHeight
+      $('jumpBtn').classList.remove('show')
     }
-    return false
   }
 
-  function refresh() {
-    api('state').then(function (value) {
-      requests = value.requests || []
-      if (value.share) {
-        boot.paused = value.share.paused === true
-        mode.textContent = boot.paused ? 'paused' : 'shared folder'
-      }
-      setBanner('')
-      render()
-    }).catch(function (error) {
-      setBanner(error.message)
-    }).then(function () {
-      schedule(busy() ? 1500 : 5000)
+  $('stream').addEventListener('scroll', function () {
+    $('jumpBtn').classList.toggle('show', !nearBottom())
+  })
+  $('jumpBtn').onclick = function () { scrollBottom(true) }
+
+  function setBanner(text) {
+    $('banner').textContent = text || ''
+    $('banner').classList.toggle('show', !!text)
+  }
+
+  function renderFiles() {
+    var q = $('fileFilter').value.trim().toLowerCase()
+    var list = files.filter(function (f) { return !q || f.path.toLowerCase().indexOf(q) >= 0 })
+    var box = $('fileList')
+    if (!list.length) {
+      box.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--muted)">' + (files.length ? 'No matching files' : 'Folder is empty') + '</div>'
+      return
+    }
+    box.innerHTML = list.map(function (f) {
+      var b = fileBadge(f.path)
+      return '<div class="file-item" data-file="' + esc(f.path) + '" title="' + esc(f.path) + '">'
+        + '<span class="ftype ' + b.cls + '">' + esc(b.label) + '</span>'
+        + '<span class="fname">' + esc(f.path) + '</span>'
+        + '<span class="fsize">' + esc(bytesText(f.size)) + '</span></div>'
+    }).join('')
+    box.querySelectorAll('[data-file]').forEach(function (el) {
+      el.onclick = function () { openPreview(el.getAttribute('data-file')) }
     })
   }
 
+  function loadFiles() {
+    api('files').then(function (v) { files = v.files || []; renderFiles() }).catch(function () {})
+  }
+
+  function openPreview(path) {
+    $('previewTitle').textContent = path
+    $('previewMeta').textContent = 'Loading…'
+    $('previewBody').textContent = ''
+    $('previewModal').classList.add('open')
+    api('file', { path: path }).then(function (v) {
+      $('previewMeta').textContent = 'Size: ' + (v.bytesText || bytesText(v.size)) + (v.truncated ? ' (first 128 KB)' : '')
+      $('previewBody').textContent = v.binary ? 'Binary file (Office document, image, etc.) — cannot preview as text here.' : (v.text || '(empty file)')
+    }).catch(function (e) {
+      $('previewMeta').textContent = ''
+      $('previewBody').textContent = 'Could not preview: ' + e.message
+    })
+  }
+
+  function updateAgentBubble(node, item) {
+    var agent = node.querySelector('.msg.agent')
+    var active = item.status === 'queued' || item.status === 'running'
+    var show = !!(item.reply || item.error || active)
+    agent.style.display = show ? '' : 'none'
+    if (!show) return
+
+    agent.querySelector('.activity').innerHTML = active
+      ? '<span class="pulse"></span><span>' + esc(activityText(item.activity, item.status)) + '</span>'
+      : ''
+
+    var replyEl = agent.querySelector('.reply-body')
+    var text = item.reply || ''
+    var sig = text + '|' + (active ? '1' : '0')
+    if (replyEl.getAttribute('data-sig') !== sig) {
+      replyEl.setAttribute('data-sig', sig)
+      replyEl.innerHTML = (text ? renderMd(text) : '') + (active && text ? '<span class="cursor"></span>' : '')
+    }
+
+    var metaEl = agent.querySelector('.meta')
+    var meta = ''
+    if (item.commit && item.commit.short) {
+      meta += '<code>' + esc(item.commit.short) + '</code><span>' + esc(String(item.commit.files || 0)) + ' file(s), +' + esc(String(item.commit.insertions || 0)) + ' −' + esc(String(item.commit.deletions || 0)) + '</span>'
+    }
+    if (item.error) meta += '<span class="error">' + esc(item.error) + '</span>'
+    if (item.commitError) meta += '<span class="error">commit failed: ' + esc(item.commitError) + '</span>'
+    if (metaEl.getAttribute('data-sig') !== meta) {
+      metaEl.setAttribute('data-sig', meta)
+      metaEl.innerHTML = meta
+      metaEl.style.display = meta ? 'flex' : 'none'
+    }
+  }
+
+  function reconcile(forceScroll) {
+    var thread = $('thread')
+    var shouldStick = forceScroll || nearBottom()
+    optimistic = optimistic.filter(function (opt) {
+      return !requests.some(function (m) { return m.text === opt.text && m.createdAt >= opt.createdAt - 15000 })
+    })
+    var combined = requests.concat(optimistic)
+    if (!combined.length) {
+      if (!thread.querySelector('.empty')) thread.innerHTML = '<div class="empty">No messages yet. Say hello below.</div>'
+      return
+    }
+    var empty = thread.querySelector('.empty')
+    if (empty) empty.remove()
+
+    var keep = {}
+    for (var i = 0; i < combined.length; i += 1) {
+      var item = combined[i]
+      keep[item.id] = true
+      var node = thread.querySelector('.turn[data-key="' + item.id + '"]')
+      if (!node) {
+        node = document.createElement('div')
+        node.className = 'turn'
+        node.setAttribute('data-key', item.id)
+        var mine = item.guestName === boot.guest
+        node.innerHTML = '<div class="msg ' + (mine ? 'mine' : 'them') + '"><div class="who"><strong>' + esc(item.guestName || 'guest') + '</strong></div><div class="body"></div></div>'
+          + '<div class="msg agent" style="display:none"><div class="who"><strong>DSH</strong><span class="activity"></span></div><div class="md reply-body"></div><div class="meta" style="display:none"></div></div>'
+        node.querySelector('.body').textContent = item.text || ''
+        thread.appendChild(node)
+      }
+      updateAgentBubble(node, item)
+    }
+    thread.querySelectorAll('.turn').forEach(function (n) {
+      if (!keep[n.getAttribute('data-key')]) n.remove()
+    })
+    if (shouldStick) scrollBottom(true)
+  }
+
+  function applyDelta(delta) {
+    if (!delta || !delta.id) return
+    var shouldStick = nearBottom()
+    for (var i = 0; i < requests.length; i += 1) {
+      if (requests[i].id === delta.id) {
+        if (typeof delta.reply === 'string') requests[i].reply = delta.reply
+        if (delta.activity !== undefined) requests[i].activity = delta.activity
+        requests[i].status = 'running'
+        var node = $('thread').querySelector('.turn[data-key="' + delta.id + '"]')
+        if (node) updateAgentBubble(node, requests[i])
+        if (shouldStick) scrollBottom(true)
+        return
+      }
+    }
+  }
+
+  function setLive(ok, label) {
+    $('livePill').className = 'pill' + (ok ? ' live' : '')
+    $('liveDot').className = 'dot' + (ok ? ' on' : '')
+    $('liveText').textContent = label
+  }
+
+  function connectSse() {
+    if (es) es.close()
+    clearTimeout(pollTimer)
+    var first = true
+    es = new EventSource(boot.sse + '?k=' + encodeURIComponent(boot.token))
+    es.onopen = function () { setLive(true, 'Live'); setBanner('') }
+    es.addEventListener('state', function (ev) {
+      try {
+        var value = JSON.parse(ev.data)
+        var prevCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
+        requests = value.requests || []
+        if (value.share) {
+          boot.paused = value.share.paused === true
+          $('mode').textContent = boot.paused ? 'paused' : 'shared folder'
+          $('mode').className = 'pill' + (boot.paused ? ' warn' : '')
+        }
+        reconcile(first)
+        first = false
+        var nextCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
+        if (nextCommits > prevCommits) loadFiles()
+      } catch (e) {}
+    })
+    es.addEventListener('delta', function (ev) {
+      try { applyDelta(JSON.parse(ev.data)) } catch (e) {}
+    })
+    es.onerror = function () {
+      setLive(false, 'Reconnecting…')
+      api('state').then(function (v) { requests = v.requests || []; reconcile(false) }).catch(function (e) { setBanner(e.message) })
+    }
+  }
+
   function submit() {
+    var input = $('input')
     var text = input.value.trim()
-    if (text === '' || sending) return
+    if (!text || sending) return
     if (boot.paused) { setBanner('The owner paused this share.'); return }
     sending = true
-    send.disabled = true
-    api('submit', { text: text }).then(function () {
-      input.value = ''
-      count.textContent = '0'
-      setBanner('')
-      return refresh()
-    }).catch(function (error) {
+    $('send').disabled = true
+    var localId = 'opt_' + Date.now()
+    optimistic.push({ id: localId, guestName: boot.guest, text: text, status: 'queued', activity: 'thinking', createdAt: Date.now() })
+    input.value = ''
+    input.style.height = 'auto'
+    $('count').textContent = '0'
+    setBanner('')
+    reconcile(true)
+
+    api('submit', { text: text }).catch(function (error) {
+      optimistic = optimistic.filter(function (o) { return o.id !== localId })
+      reconcile(false)
       setBanner(error.message)
+      input.value = text
     }).then(function () {
       sending = false
-      send.disabled = false
+      $('send').disabled = false
       input.focus()
     })
   }
 
-  input.addEventListener('input', function () {
-    count.textContent = String(input.value.length)
-    input.style.height = 'auto'
-    input.style.height = Math.min(220, input.scrollHeight) + 'px'
+  $('input').addEventListener('input', function () {
+    var el = $('input')
+    $('count').textContent = String(el.value.length)
+    el.style.height = 'auto'
+    el.style.height = Math.min(180, el.scrollHeight) + 'px'
   })
-  input.addEventListener('keydown', function (event) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+  $('input').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault()
       submit()
     }
   })
-  send.addEventListener('click', submit)
-  document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') refresh()
-  })
-  refresh()
+  $('send').onclick = submit
+  $('refreshFiles').onclick = loadFiles
+  $('fileFilter').oninput = renderFiles
+  $('closePreview').onclick = function () { $('previewModal').classList.remove('open') }
+  $('previewModal').onclick = function (e) { if (e.target === $('previewModal')) $('previewModal').classList.remove('open') }
+
+  loadFiles()
+  connectSse()
 })()
 </script>
 </body>
