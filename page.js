@@ -8,7 +8,7 @@
  * @module dsh-colab/page
  */
 
-import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+import { NEW_FILE_MODAL_HTML, PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
 
 /** Escape one value for HTML text or an attribute. */
 function escapeHtml(value) {
@@ -225,11 +225,19 @@ ${PANE_CSS}
 <body>
 <div class="app">
   <aside class="side">
-    <div class="brand"><span class="brand-dot"></span><span>DSH Colab</span></div>
+    <div class="brand"><span class="brand-dot"></span><span>DSH Colab</span><button class="theme-btn" id="themeBtn" type="button">☀️ Light</button></div>
+    <div class="new-wrap" style="padding:4px 14px 10px">
+      <button class="new-btn" id="newMenuBtn" type="button" style="width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:9px 12px;border-radius:11px;border:1px solid var(--line);background:var(--card);color:var(--text);font:600 13px/1 inherit;cursor:pointer">＋ New / Upload</button>
+      <div class="new-menu" id="newMenu">
+        <button id="menuNewText" type="button">📄 New document (Markdown / Text)</button>
+        <button id="menuUploadFile" type="button">⬆️ Upload file (Word / Excel / PPT / PDF)</button>
+      </div>
+    </div>
     <div class="sec-title"><span>Shared files</span><button class="btn" id="refreshFiles" type="button" style="padding:2px 7px;font-size:11px">Refresh</button></div>
     <div class="file-search"><input id="fileFilter" placeholder="Filter files…"></div>
     <div class="file-list" id="fileList"><div style="padding:8px;font-size:12px;color:var(--muted)">Loading…</div></div>
   </aside>
+  <div class="resizer" id="resizerLeft" title="Drag to resize sidebar"></div>
 
   <main class="main">
     <div class="topbar">
@@ -257,6 +265,7 @@ ${PANE_CSS}
 ${PANE_HTML}
 </div>
 
+${NEW_FILE_MODAL_HTML}
 <script>
 (function () {
   'use strict'
@@ -579,6 +588,13 @@ ${PANE_SCRIPT}
   $('refreshFiles').onclick = loadFiles
   $('fileFilter').oninput = renderFiles
 
+  initThemeAndSplitters()
+  initNewMenuAndModal({
+    toast: function (kind, text) { setBanner(text) },
+    canCreate: function () { return true },
+    saveFile: function (path, payload) { return api('save', Object.assign({ path: path }, payload)) },
+    onCreated: function (path) { loadFiles(); filePane.open(path, 'preview') }
+  })
   loadFiles()
   connectSse()
 })()

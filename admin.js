@@ -9,7 +9,7 @@
  * @module dsh-colab/admin
  */
 
-import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+import { NEW_FILE_MODAL_HTML, PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
 
 /** Escape HTML text. */
 function esc(value) {
@@ -227,8 +227,16 @@ ${PANE_CSS}
 <body>
 <div class="app">
   <aside class="side">
-    <div class="brand"><span class="brand-dot"></span><span>DSH Colab · 主机</span></div>
-    <div class="new-wrap"><button class="new-btn" id="openCreate" type="button">＋ 共享文件夹</button></div>
+    <div class="brand"><span class="brand-dot"></span><span>DSH Colab · 主机</span><button class="theme-btn" id="themeBtn" type="button">☀️ 浅色</button></div>
+    <div class="new-wrap">
+      <button class="new-btn" id="newMenuBtn" type="button">＋ 新建 / 上传</button>
+      <div class="new-menu" id="newMenu">
+        <button id="menuNewText" type="button">📄 新建文档（Markdown / 文本）</button>
+        <button id="menuUploadFile" type="button">⬆️ 上传新文件（Word / Excel / PPT / PDF）</button>
+        <div class="sep"></div>
+        <button id="openCreate" type="button">📁 共享新的文件夹</button>
+      </div>
+    </div>
     <div class="sec-title"><span>我的共享</span><span id="shareCount">0</span></div>
     <div class="share-list" id="shareList"></div>
     <div class="files-wrap">
@@ -237,6 +245,7 @@ ${PANE_CSS}
       <div class="file-list" id="fileList"><div style="padding:8px;font-size:12px;color:var(--muted)">选择一个共享查看文件</div></div>
     </div>
   </aside>
+  <div class="resizer" id="resizerLeft" title="拖动调整侧边栏宽度"></div>
 
   <main class="main">
     <div class="topbar">
@@ -309,6 +318,7 @@ ${PANE_HTML}
   </div>
 </div>
 
+${NEW_FILE_MODAL_HTML}
 <script>
 (function () {
   'use strict'
@@ -703,7 +713,7 @@ ${PANE_SCRIPT}
     })
   }
 
-  $('openCreate').onclick = function () { $('createErr').textContent = ''; $('createModal').classList.add('open'); $('dir').focus() }
+  $('openCreate').onclick = function () { $('newMenu').classList.remove('open'); $('createErr').textContent = ''; $('createModal').classList.add('open'); $('dir').focus() }
   $('emptyCreate').onclick = $('openCreate').onclick
   $('closeCreate').onclick = function () { $('createModal').classList.remove('open') }
   $('createModal').onclick = function (e) { if (e.target === $('createModal')) $('createModal').classList.remove('open') }
@@ -761,6 +771,13 @@ ${PANE_SCRIPT}
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendOwnerChat() }
   })
 
+  initThemeAndSplitters()
+  initNewMenuAndModal({
+    toast: showToast,
+    canCreate: function () { return !!activeId },
+    saveFile: function (path, payload) { return api('save', Object.assign({ shareId: activeId, path: path, name: 'Owner' }, payload)) },
+    onCreated: function (path) { loadFiles(); filePane.open(path, 'preview') }
+  })
   loadStatus()
 })()
 </script>

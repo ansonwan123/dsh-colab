@@ -1,16 +1,107 @@
 /**
- * Shared Cursor/DSH-style docked right-side File / Diff / Editor pane.
+ * Shared Cursor/DSH-style docked right-side File / Diff / Editor pane,
+ * explicit Dark/Light theme, draggable pane resizers, and Google Drive–style
+ * New File / Upload File modal.
  *
- * Embedded directly into `join.js`, `admin.js`, and `page.js` so all three
- * surfaces share the same PDF viewer, red/green Git diff view, and manual
- * edit/upload controls without external assets.
+ * Embedded directly into `join.js`, `admin.js`, and `page.js` without external assets.
  *
  * @module dsh-colab/pane
  */
 
 export const PANE_CSS = `
+  /* Explicit Dark (default) and Light themes */
+  :root, html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #131314;
+    --side: #1b1c1d;
+    --card: #1e1f20;
+    --text: #e3e3e3;
+    --muted: #9aa0a6;
+    --line: rgba(255,255,255,.10);
+    --hover: rgba(255,255,255,.06);
+    --active: rgba(138,180,248,.16);
+    --accent: #8ab4f8;
+    --accent-text: #0b1929;
+    --mine: #2a56c6;
+    --mine-text: #f8faff;
+    --agent: #1e1f20;
+    --code: rgba(255,255,255,.08);
+    --ok: #81c995;
+    --ok-bg: rgba(129,201,149,.14);
+    --warn: #f2c14e;
+    --warn-bg: rgba(242,193,78,.14);
+    --bad: #f28b82;
+    --bad-bg: rgba(242,139,130,.14);
+    --diff-add-bg: rgba(46, 160, 67, 0.24);
+    --diff-add-fg: #7ee787;
+    --diff-del-bg: rgba(248, 81, 73, 0.24);
+    --diff-del-fg: #ffa198;
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f8f9fa;
+    --side: #f1f3f4;
+    --card: #ffffff;
+    --text: #1f1f1f;
+    --muted: #5f6368;
+    --line: rgba(0,0,0,.10);
+    --hover: rgba(0,0,0,.045);
+    --active: rgba(26,115,232,.12);
+    --accent: #1a73e8;
+    --accent-text: #ffffff;
+    --mine: #1a73e8;
+    --mine-text: #ffffff;
+    --agent: #ffffff;
+    --code: rgba(0,0,0,.055);
+    --ok: #137333;
+    --ok-bg: rgba(19,115,51,.10);
+    --warn: #b45309;
+    --warn-bg: rgba(180,83,9,.14);
+    --bad: #c5221f;
+    --bad-bg: rgba(197,34,31,.10);
+    --diff-add-bg: rgba(46, 160, 67, 0.16);
+    --diff-add-fg: #1a7f37;
+    --diff-del-bg: rgba(248, 81, 73, 0.16);
+    --diff-del-fg: #cf222e;
+  }
+
+  /* Resizable 3-pane splitters (Cursor / IDE style) */
+  .side { width: var(--side-w, 270px) !important; flex: 0 0 var(--side-w, 270px) !important; min-width: 180px; max-width: 520px; }
+  .resizer {
+    width: 5px; flex: 0 0 5px; cursor: col-resize; background: transparent;
+    position: relative; z-index: 12; transition: background .12s;
+  }
+  .resizer:hover, .resizer.dragging { background: var(--accent); }
+  .resizer-right { display: none; }
+  .resizer-right.open { display: block; }
+  body.resizing { cursor: col-resize; user-select: none; }
+  body.resizing iframe { pointer-events: none; }
+
+  /* Google Drive–style "+" dropdown menu */
+  .new-wrap { position: relative; }
+  .new-menu {
+    position: absolute; left: 14px; right: 14px; top: calc(100% - 6px); z-index: 30;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 6px; box-shadow: 0 10px 30px rgba(0,0,0,.30); display: none; flex-direction: column; gap: 2px;
+  }
+  .new-menu.open { display: flex; }
+  .new-menu button {
+    width: 100%; text-align: left; padding: 9px 10px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--text); font: 500 13px/1.25 inherit; cursor: pointer;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .new-menu button:hover { background: var(--hover); }
+  .new-menu .sep { height: 1px; background: var(--line); margin: 4px 6px; }
+
+  .theme-btn {
+    margin-left: auto; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line);
+    background: transparent; color: var(--muted); font: 500 11.5px/1 inherit; cursor: pointer;
+  }
+  .theme-btn:hover { background: var(--hover); color: var(--text); }
+
+  /* Docked right-side File / Diff / Editor pane */
   .fpane {
-    width: 46%; min-width: 340px; max-width: 780px; flex: 0 0 auto;
+    width: var(--pane-w, 44vw); min-width: 280px; max-width: 75vw; flex: 0 0 auto;
     border-left: 1px solid var(--line); background: var(--card);
     display: none; flex-direction: column; min-height: 0;
   }
@@ -29,7 +120,7 @@ export const PANE_CSS = `
     background: transparent; color: var(--muted); font: 500 12.5px/1.1 inherit; cursor: pointer;
   }
   .fp-tab:hover { background: var(--hover); color: var(--text); }
-  .fp-tab.active { background: var(--active, rgba(26,115,232,.14)); color: var(--accent); font-weight: 600; }
+  .fp-tab.active { background: var(--active); color: var(--accent); font-weight: 600; }
   .fp-meta { margin-left: auto; font-size: 11.5px; color: var(--muted); }
   .fp-body { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
   .fp-code {
@@ -50,14 +141,10 @@ export const PANE_CSS = `
   }
   .diff-wrap { font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; padding: 8px 0 16px; }
   .diff-line { padding: 1px 14px; white-space: pre-wrap; word-break: break-word; }
-  .diff-add { background: rgba(46, 160, 67, 0.18); color: #1a7f37; }
-  .diff-del { background: rgba(248, 81, 73, 0.18); color: #cf222e; }
-  .diff-hunk { background: rgba(56, 139, 253, 0.13); color: var(--accent); padding: 4px 14px; margin-top: 6px; font-weight: 600; }
+  .diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+  .diff-hunk { background: rgba(56, 139, 253, 0.14); color: var(--accent); padding: 4px 14px; margin-top: 6px; font-weight: 600; }
   .diff-ctx { color: var(--text); opacity: .85; }
-  @media (prefers-color-scheme: dark) {
-    .diff-add { background: rgba(46, 160, 67, 0.24); color: #7ee787; }
-    .diff-del { background: rgba(248, 81, 73, 0.24); color: #ffa198; }
-  }
 
   /* PDF & Image & Office */
   .pdf-frame { width: 100%; height: 100%; border: 0; flex: 1 1 auto; background: #fff; }
@@ -89,11 +176,13 @@ export const PANE_CSS = `
   .hist-mini-row { display: flex; gap: 8px; padding: 4px 0; border-bottom: 1px dashed var(--line); align-items: center; }
   .hist-mini-row:last-child { border-bottom: 0; }
   @media (max-width: 980px) {
+    .resizer-right { display: none !important; }
     .fpane { position: fixed; inset: 0 0 0 auto; width: 92vw; max-width: 680px; z-index: 35; box-shadow: -8px 0 32px rgba(0,0,0,.32); }
   }
 `
 
 export const PANE_HTML = `
+  <div class="resizer resizer-right" id="resizerRight" title="拖动调整文件预览宽度"></div>
   <aside class="fpane" id="fpane">
     <div class="fp-head">
       <span class="fp-title" id="fpTitle">文件</span>
@@ -110,13 +199,173 @@ export const PANE_HTML = `
   </aside>
 `
 
+export const NEW_FILE_MODAL_HTML = `
+<div class="backdrop" id="newFileModal">
+  <div class="modal">
+    <div class="modal-head"><h3 id="nfTitle">新建文档</h3><button class="btn" id="closeNewFile" type="button">关闭</button></div>
+    <div id="nfTextWrap">
+      <div class="field"><label>文件路径（相对共享根目录，例如 notes/meeting.md）</label><input id="nfPath" placeholder="notes/new-note.md"></div>
+      <div class="field"><label>初始内容（可选）</label><textarea id="nfContent" rows="6" placeholder="# 标题&#10;&#10;写点内容…" style="min-height:110px"></textarea></div>
+    </div>
+    <div id="nfUploadWrap" style="display:none">
+      <div class="field"><label>选择本机文件（Word / Excel / PPT / PDF / 图片 / 文本）</label><input id="nfFile" type="file"></div>
+      <div class="field"><label>保存到共享目录的路径（选文件后自动填入，也可加子目录如 docs/报告.docx）</label><input id="nfUploadPath" placeholder="例如 docs/report.docx"></div>
+    </div>
+    <div class="field"><label>提交说明（可选，会写入 Git 历史）</label><input id="nfMsg" placeholder="例如：新建会议纪要"></div>
+    <div id="nfErr" style="color:var(--bad);font-size:12px;margin-bottom:8px;white-space:pre-wrap"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn primary" id="nfSubmit" type="button">创建并提交</button>
+    </div>
+  </div>
+</div>
+`
+
 export const PANE_SCRIPT = `
+  function initThemeAndSplitters() {
+    var savedTheme = 'dark'
+    try { savedTheme = localStorage.getItem('dsh-colab-theme') || 'dark' } catch (e) {}
+    function applyTheme(theme) {
+      document.documentElement.setAttribute('data-theme', theme)
+      var btn = $('themeBtn')
+      if (btn) btn.textContent = theme === 'dark' ? '☀️ 浅色' : '🌙 深色'
+      try { localStorage.setItem('dsh-colab-theme', theme) } catch (e) {}
+    }
+    applyTheme(savedTheme)
+    var tBtn = $('themeBtn')
+    if (tBtn) {
+      tBtn.onclick = function () {
+        var cur = document.documentElement.getAttribute('data-theme') || 'dark'
+        applyTheme(cur === 'dark' ? 'light' : 'dark')
+      }
+    }
+
+    try {
+      var sw = localStorage.getItem('dsh-colab-side-w')
+      if (sw) document.documentElement.style.setProperty('--side-w', sw)
+      var pw = localStorage.getItem('dsh-colab-pane-w')
+      if (pw) document.documentElement.style.setProperty('--pane-w', pw)
+    } catch (e) {}
+
+    function bindResizer(handle, side) {
+      if (!handle) return
+      handle.addEventListener('mousedown', function (ev) {
+        ev.preventDefault()
+        document.body.classList.add('resizing')
+        handle.classList.add('dragging')
+        function onMove(e) {
+          if (side === 'left') {
+            var w = Math.max(180, Math.min(520, e.clientX))
+            document.documentElement.style.setProperty('--side-w', w + 'px')
+          } else {
+            var maxW = Math.floor(window.innerWidth * 0.75)
+            var rw = Math.max(280, Math.min(maxW, window.innerWidth - e.clientX))
+            document.documentElement.style.setProperty('--pane-w', rw + 'px')
+          }
+        }
+        function onUp() {
+          document.body.classList.remove('resizing')
+          handle.classList.remove('dragging')
+          window.removeEventListener('mousemove', onMove)
+          window.removeEventListener('mouseup', onUp)
+          try {
+            if (side === 'left') localStorage.setItem('dsh-colab-side-w', getComputedStyle(document.documentElement).getPropertyValue('--side-w').trim())
+            else localStorage.setItem('dsh-colab-pane-w', getComputedStyle(document.documentElement).getPropertyValue('--pane-w').trim())
+          } catch (e) {}
+        }
+        window.addEventListener('mousemove', onMove)
+        window.addEventListener('mouseup', onUp)
+      })
+    }
+    bindResizer($('resizerLeft'), 'left')
+    bindResizer($('resizerRight'), 'right')
+  }
+
+  function initNewMenuAndModal(opts) {
+    var btn = $('newMenuBtn')
+    var menu = $('newMenu')
+    if (btn && menu) {
+      btn.onclick = function (e) { e.stopPropagation(); menu.classList.toggle('open') }
+      document.addEventListener('click', function () { menu.classList.remove('open') })
+      menu.onclick = function (e) { e.stopPropagation() }
+    }
+
+    var mode = 'text'
+    function openModal(nextMode) {
+      if (menu) menu.classList.remove('open')
+      if (opts.canCreate && !opts.canCreate()) {
+        opts.toast('err', '请先选择或加入一个共享文件夹')
+        return
+      }
+      mode = nextMode
+      $('nfErr').textContent = ''
+      $('nfMsg').value = ''
+      $('nfTitle').textContent = mode === 'upload' ? '上传新文件' : '新建文档'
+      $('nfTextWrap').style.display = mode === 'upload' ? 'none' : 'block'
+      $('nfUploadWrap').style.display = mode === 'upload' ? 'block' : 'none'
+      $('nfSubmit').textContent = mode === 'upload' ? '上传并提交' : '创建并提交'
+      if (mode === 'upload') { $('nfFile').value = ''; $('nfUploadPath').value = '' }
+      else { $('nfPath').value = ''; $('nfContent').value = '' }
+      $('newFileModal').classList.add('open')
+      if (mode === 'text') $('nfPath').focus()
+    }
+
+    var mNewText = $('menuNewText')
+    var mUpload = $('menuUploadFile')
+    if (mNewText) mNewText.onclick = function () { openModal('text') }
+    if (mUpload) mUpload.onclick = function () { openModal('upload') }
+    $('closeNewFile').onclick = function () { $('newFileModal').classList.remove('open') }
+    $('newFileModal').onclick = function (e) { if (e.target === $('newFileModal')) $('newFileModal').classList.remove('open') }
+    $('nfFile').onchange = function () {
+      var f = $('nfFile').files && $('nfFile').files[0]
+      if (f && !$('nfUploadPath').value.trim()) $('nfUploadPath').value = f.name
+    }
+
+    $('nfSubmit').onclick = function () {
+      $('nfErr').textContent = ''
+      var msg = $('nfMsg').value.trim()
+      if (mode === 'text') {
+        var p = $('nfPath').value.trim()
+        if (!p) { $('nfErr').textContent = '请填写文件路径，例如 notes/todo.md'; return }
+        $('nfSubmit').disabled = true
+        opts.saveFile(p, { text: $('nfContent').value, message: msg || ('create ' + p) }).then(function (v) {
+          $('newFileModal').classList.remove('open')
+          opts.toast('ok', '已创建 ' + p + (v.commit && v.commit.short ? ' (' + v.commit.short + ')' : ''))
+          if (opts.onCreated) opts.onCreated(p)
+        }).catch(function (e) { $('nfErr').textContent = e.message }).then(function () { $('nfSubmit').disabled = false })
+      } else {
+        var f = $('nfFile').files && $('nfFile').files[0]
+        var up = $('nfUploadPath').value.trim() || (f ? f.name : '')
+        if (!f || !up) { $('nfErr').textContent = '请选择文件并确认保存路径'; return }
+        $('nfSubmit').disabled = true
+        var reader = new FileReader()
+        reader.onload = function () {
+          var res = String(reader.result || '')
+          var b64 = res.indexOf(',') >= 0 ? res.slice(res.indexOf(',') + 1) : res
+          opts.saveFile(up, { base64: b64, message: msg || ('upload ' + up) }).then(function (v) {
+            $('newFileModal').classList.remove('open')
+            opts.toast('ok', '已上传 ' + up + (v.commit && v.commit.short ? ' (' + v.commit.short + ')' : ''))
+            if (opts.onCreated) opts.onCreated(up)
+          }).catch(function (e) { $('nfErr').textContent = e.message }).then(function () { $('nfSubmit').disabled = false })
+        }
+        reader.onerror = function () { $('nfSubmit').disabled = false; $('nfErr').textContent = '读取本地文件失败' }
+        reader.readAsDataURL(f)
+      }
+    }
+    return { openModal: openModal }
+  }
+
   function createFilePane(opts) {
     var pane = $('fpane')
+    var resizerRight = $('resizerRight')
     var currentPath = null
     var currentTab = 'preview'
     var previewData = null
     var diffData = null
+
+    function setOpen(open) {
+      pane.classList.toggle('open', open)
+      if (resizerRight) resizerRight.classList.toggle('open', open)
+    }
 
     function setTab(tab) {
       currentTab = tab
@@ -129,7 +378,7 @@ export const PANE_SCRIPT = `
     pane.querySelectorAll('[data-fptab]').forEach(function (b) {
       b.onclick = function () { setTab(b.getAttribute('data-fptab')) }
     })
-    $('fpClose').onclick = function () { pane.classList.remove('open'); currentPath = null }
+    $('fpClose').onclick = function () { setOpen(false); currentPath = null }
 
     function renderNumberedText(text) {
       var lines = String(text || '').replace(/\\r\\n/g, '\\n').split('\\n')
@@ -330,12 +579,12 @@ export const PANE_SCRIPT = `
         currentPath = path
         previewData = null
         diffData = null
-        pane.classList.add('open')
+        setOpen(true)
         setTab(tab || 'preview')
         refresh()
       },
       refresh: refresh,
-      close: function () { pane.classList.remove('open'); currentPath = null },
+      close: function () { setOpen(false); currentPath = null },
       current: function () { return currentPath }
     }
   }

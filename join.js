@@ -8,7 +8,7 @@
  * @module dsh-colab/join
  */
 
-import { PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
+import { NEW_FILE_MODAL_HTML, PANE_CSS, PANE_HTML, PANE_SCRIPT } from './pane.js'
 
 /** Escape HTML text. */
 function esc(value) {
@@ -266,8 +266,16 @@ ${PANE_CSS}
 <body>
 <div class="app">
   <aside class="side">
-    <div class="brand"><span class="brand-dot"></span><span>DSH Colab</span></div>
-    <div class="new-wrap"><button class="new-btn" id="openJoin" type="button">＋ 加入共享文件夹</button></div>
+    <div class="brand"><span class="brand-dot"></span><span>DSH Colab</span><button class="theme-btn" id="themeBtn" type="button">☀️ 浅色</button></div>
+    <div class="new-wrap">
+      <button class="new-btn" id="newMenuBtn" type="button">＋ 新建 / 上传</button>
+      <div class="new-menu" id="newMenu">
+        <button id="menuNewText" type="button">📄 新建文档（Markdown / 文本）</button>
+        <button id="menuUploadFile" type="button">⬆️ 上传新文件（Word / Excel / PPT / PDF）</button>
+        <div class="sep"></div>
+        <button id="openJoin" type="button">📁 加入新的共享文件夹</button>
+      </div>
+    </div>
     <div class="sec-title"><span>已加入的共享</span><span id="roomCount">0</span></div>
     <div class="room-list" id="roomList"></div>
     <div class="files-wrap">
@@ -276,6 +284,7 @@ ${PANE_CSS}
       <div class="file-list" id="fileList"><div class="muted" style="padding:8px">选择一个共享文件夹查看文件</div></div>
     </div>
   </aside>
+  <div class="resizer" id="resizerLeft" title="拖动调整侧边栏宽度"></div>
 
   <main class="main">
     <div class="topbar" id="topbar">
@@ -326,6 +335,7 @@ ${PANE_HTML}
   </div>
 </div>
 
+${NEW_FILE_MODAL_HTML}
 <script>
 (function () {
   'use strict'
@@ -815,7 +825,7 @@ ${PANE_SCRIPT}
     })
   }
 
-  function openJoinModal() { $('joinErr').textContent = ''; $('joinModal').classList.add('open'); $('invite').focus() }
+  function openJoinModal() { $('newMenu').classList.remove('open'); $('joinErr').textContent = ''; $('joinModal').classList.add('open'); $('invite').focus() }
   function closeJoinModal() { $('joinModal').classList.remove('open') }
 
   $('openJoin').onclick = openJoinModal
@@ -874,6 +884,13 @@ ${PANE_SCRIPT}
     }
   })
 
+  initThemeAndSplitters()
+  initNewMenuAndModal({
+    toast: showToast,
+    canCreate: function () { return !!activeId },
+    saveFile: function (path, payload) { return api('save', Object.assign({ roomId: activeId, path: path }, payload)) },
+    onCreated: function (path) { loadFiles(); filePane.open(path, 'preview') }
+  })
   loadRooms()
 })()
 </script>
