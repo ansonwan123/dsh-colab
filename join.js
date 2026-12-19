@@ -104,7 +104,44 @@ export function joinPage(defaults) {
     timer = setTimeout(refresh, ms)
   }
 
-  function render(list) {
+  function typingRequest() {
+    var active = document.activeElement
+    return !!(active && roomsBox.contains(active) && active.hasAttribute('data-req'))
+  }
+
+  function readDrafts() {
+    var drafts = {}
+    var focusId = null
+    var start = 0
+    var end = 0
+    roomsBox.querySelectorAll('.room').forEach(function (room) {
+      var input = room.querySelector('[data-req]')
+      if (!input) return
+      var id = room.getAttribute('data-id')
+      drafts[id] = input.value
+      if (input === document.activeElement) {
+        focusId = id
+        start = input.selectionStart || 0
+        end = input.selectionEnd || 0
+      }
+    })
+    return { drafts: drafts, focusId: focusId, start: start, end: end }
+  }
+
+  function restoreDrafts(state) {
+    Object.keys(state.drafts).forEach(function (id) {
+      var room = roomsBox.querySelector('.room[data-id="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]')
+      var input = room && room.querySelector('[data-req]')
+      if (!input) return
+      input.value = state.drafts[id]
+      if (state.focusId === id) {
+        input.focus()
+        try { input.setSelectionRange(state.start, state.end) } catch (e) {}
+      }
+    })
+  }
+
+  function render(list, state) {
     if (!list.rooms.length) { roomsBox.innerHTML = '<span class="muted">还没有加入任何共享。</span>'; return }
     roomsBox.innerHTML = list.rooms.map(function (room) {
       var reqs = (room.requests || []).slice(0, 4).map(function (r) {
@@ -112,6 +149,7 @@ export function joinPage(defaults) {
           + (r.reply ? '<div class="reply">' + esc(r.reply.slice(0, 400)) + '</div>' : '')
           + (r.error ? '<div class="err">' + esc(r.error) + '</div>' : '') + '</li>'
       }).join('')
+      var draft = state.drafts[room.roomId] || ''
       return '<div class="room" data-id="' + esc(room.roomId) + '">'
         + '<div class="row"><span class="name">' + esc(room.label || room.roomId) + '</span>'
         + '<span class="badge">' + esc(room.host) + '</span>'
@@ -119,7 +157,7 @@ export function joinPage(defaults) {
         + '<span class="badge">' + esc(room.bytesText) + '</span>'
         + '<button data-act="sync" style="margin-left:auto">重新同步</button></div>'
         + '<div class="path">' + esc(room.dir) + '</div>'
-        + '<div class="row"><input data-req placeholder="向主人的 agent 提一个请求…" style="flex:1 1 320px"><button data-act="send">发送</button></div>'
+        + '<div class="row"><input data-req placeholder="向主人的 agent 提一个请求…" style="flex:1 1 320px" value="' + esc(draft) + '"><button data-act="send">发送</button></div>'
         + (reqs ? '<ul class="list">' + reqs + '</ul>' : '')
         + '</div>'
     }).join('')
@@ -127,7 +165,13 @@ export function joinPage(defaults) {
 
   function refresh() {
     api('list').then(function (list) {
-      render(list)
+      if (typingRequest()) {
+        schedule(busy(list) ? 1500 : 5000)
+        return
+      }
+      var state = readDrafts()
+      render(list, state)
+      restoreDrafts(state)
       roomsBox.querySelectorAll('[data-act]').forEach(function (button) {
         button.onclick = function () {
           var room = button.closest('.room'); var id = room.getAttribute('data-id'); var act = button.getAttribute('data-act')
@@ -146,7 +190,7 @@ export function joinPage(defaults) {
       })
       schedule(busy(list) ? 1500 : 5000)
     }).catch(function (e) {
-      roomsBox.innerHTML = '<div class="err">' + esc(e.message) + '</div>'
+      show('err', e.message)
       schedule(8000)
     })
   }
