@@ -1,0 +1,4 @@
+{
+  "title": "Shared folders",
+  "description": "Share a directory like a Google Doc: guests open a link, send requests to the DSH agent working in that folder, and every answered request becomes a git commit."
+}

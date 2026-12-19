@@ -1,0 +1,40 @@
+{
+  "name": "dsh-colab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Share a directory like a Google Doc: guests open a link, send requests to this DSH agent, and every accepted request becomes a git commit.",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.4.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "protocol.js",
+    "admin.js",
+    "join.js",
+    "page.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}
