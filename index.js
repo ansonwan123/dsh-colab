@@ -620,43 +620,68 @@ function createRuntime(ctx, settings, store) {
     }
   }
 
-  /** The guest or room member a request belongs to. */
-  const actorFor = (share, id) => {
-    if (isRecord(share.guests?.[id])) return share.guests[id]
-    if (isRecord(share.room?.members?.[id])) return share.room.members[id]
-    return undefined
+  /** Read one Session. The controller requires a cancellation signal. */
+  const readSessionState = async (service, sessionId) => {
+    if (typeof service.state !== 'function') return undefined
+    return service.state({ sessionId }, AbortSignal.timeout(8000)).catch(() => undefined)
   }
 
   /**
-   * One Session per guest. Sharing a Session would let a later guest read
-   * earlier guests' requests out of the transcript.
+   * One Session for the whole room, so later messages see the earlier chat.
+   * `created` is true when this call had to open a new Session.
    */
-  const ensureSession = async (share, actor) => {
+  const ensureSession = async (share) => {
     const service = controller()
     if (service === undefined) throw new Error('session-controller-unavailable')
     if (typeof service.create !== 'function' || typeof service.prompt !== 'function') {
-      throw new Error('This DSH version cannot create a separate Session per guest.')
+      throw new Error('This DSH version cannot open the room chat Session.')
     }
-    if (typeof actor.sessionId === 'string' && actor.sessionId !== '') {
-      if (typeof service.state !== 'function') return actor.sessionId
-      const state = await service.state({ sessionId: actor.sessionId }).catch(() => undefined)
-      if (state !== undefined) return actor.sessionId
-      actor.sessionId = undefined
+    if (typeof share.sessionId === 'string' && share.sessionId !== '') {
+      if (typeof service.state !== 'function') return { sessionId: share.sessionId, created: false }
+      const state = await readSessionState(service, share.sessionId)
+      if (state !== undefined) return { sessionId: share.sessionId, created: false }
+      share.sessionId = undefined
     }
     const created = await service.create({ cwd: share.dir })
-    actor.sessionId = created.sessionId
+    share.sessionId = created.sessionId
     try {
-      const title = `Colab · ${share.label} · ${actor.name ?? 'guest'}`.replace(/[\r\n]/g, ' ').slice(0, 80)
+      const title = `Colab · ${share.label}`.replace(/[\r\n]/g, ' ').slice(0, 80)
       await service.rename({ sessionId: created.sessionId, title })
     } catch {
       // A deployment without rename support keeps the generated title.
     }
     store.save()
-    return created.sessionId
+    return { sessionId: created.sessionId, created: true }
   }
 
-  /** The text one guest request becomes in the Session. */
-  const promptText = (share, request) => `[Colab · ${share.label}] Request from ${request.guestName}.\n\n${request.text}\n\n---\nYou are answering a guest in the shared folder "${share.dir}". Work only inside that folder, and answer in the guest's language with a short, concrete result. The folder is under git, so changes are committed automatically after this request under the guest's name.`
+  /** Recent answered turns, used only when a new Session has no transcript yet. */
+  const recentChat = (share, currentId) => (share.requests ?? [])
+    .filter(request => request.id !== currentId && typeof request.reply === 'string' && request.reply !== '')
+    .slice(-12)
+    .map(request => `${request.guestName}: ${request.text}\nDSH: ${request.reply}`)
+    .join('\n\n')
+
+  /** The chat line one message becomes in the room Session. */
+  const promptText = (share, request, includeHistory) => {
+    const history = includeHistory ? recentChat(share, request.id) : ''
+    const opening = includeHistory
+      ? `You are the DSH agent in the chat room "${share.label}". People talk here in order, and you answer in the same chat. Work inside "${share.dir}". Answer in the speaker's language. File changes are committed under the speaker's name.\n\n${history === '' ? '' : `Recent chat:\n${history}\n\n`}`
+      : ''
+    return `${opening}${request.guestName}: ${request.text}`
+  }
+
+  /** One chat row for the guest page and the room page. */
+  const chatMessage = (request) => ({
+    id: request.id,
+    guestName: request.guestName,
+    text: request.text,
+    status: request.status,
+    createdAt: request.createdAt,
+    reply: request.reply,
+    error: guestErrorLine(request.error),
+    commit: request.commit,
+    commitError: request.commitError === undefined ? undefined : 'The change could not be committed; the owner can see why.',
+  })
 
   /** Collect the plain text of one assistant message. */
   const assistantText = (record) => {
@@ -737,7 +762,7 @@ function createRuntime(ctx, settings, store) {
   const pollTurn = async (service, sessionId, afterSeq, deadline) => {
     for (;;) {
       if (Date.now() > deadline) return { ok: false, reason: 'timeout', text: '' }
-      const state = await service.state({ sessionId }).catch(() => undefined)
+      const state = await readSessionState(service, sessionId)
       if (state !== undefined && state.running !== true) {
         const page = typeof service.events === 'function'
           ? await service.events(
@@ -772,14 +797,6 @@ function createRuntime(ctx, settings, store) {
     request.error = undefined
     store.save()
 
-    const actor = actorFor(share, request.guestId)
-    if (actor === undefined) {
-      request.status = 'failed'
-      request.error = 'This request is no longer attached to a guest.'
-      request.finishedAt = Date.now()
-      store.save()
-      return
-    }
     const identity = guestIdentity(request.guestName, request.guestId)
     let repo = settings.git ? await ensureRepo(share.dir) : undefined
     if (repo !== undefined && repo.ok === false) {
@@ -790,18 +807,17 @@ function createRuntime(ctx, settings, store) {
     const preexisting = repo !== undefined ? commitDecision(await pendingChanges(share.dir)) : undefined
 
     try {
-      const sessionId = await ensureSession(share, actor)
+      const opened = await ensureSession(share)
+      const sessionId = opened.sessionId
       request.sessionId = sessionId
-      const before = typeof service.state === 'function'
-        ? await service.state({ sessionId }).catch(() => undefined)
-        : undefined
+      const before = await readSessionState(service, sessionId)
       const afterSeq = typeof before?.cursor === 'number' ? before.cursor : 0
       await service.prompt(
         {
           requestId: `colab_${request.id}`,
           sessionId,
           mode: 'queue',
-          content: [{ type: 'text', text: promptText(share, request) }],
+          content: [{ type: 'text', text: promptText(share, request, opened.created) }],
         },
         AbortSignal.timeout(30000),
       )
@@ -908,17 +924,11 @@ function createRuntime(ctx, settings, store) {
   /** Queue one guest request. */
   const submit = (share, guest, textInput) => {
     const text = String(textInput ?? '').trim()
-    if (text === '') return { ok: false, code: 'empty', message: 'Write a request first.' }
+    if (text === '') return { ok: false, code: 'empty', message: 'Write a message first.' }
     if (text.length > settings.maxRequestChars) {
-      return { ok: false, code: 'too-long', message: `Requests are limited to ${String(settings.maxRequestChars)} characters.` }
+      return { ok: false, code: 'too-long', message: `Messages are limited to ${String(settings.maxRequestChars)} characters.` }
     }
     if (share.paused === true) return { ok: false, code: 'paused', message: 'The owner paused this share.' }
-    const waiting = (share.requests ?? []).filter(
-      request => request.guestId === guest.id && (request.status === 'queued' || request.status === 'running'),
-    )
-    if (waiting.length > 0) {
-      return { ok: false, code: 'busy', message: 'Your previous request is still running. Wait for its answer.' }
-    }
     const request = {
       id: newId('req'),
       guestId: guest.id,
@@ -1083,18 +1093,7 @@ function createRuntime(ctx, settings, store) {
     label: share.label,
     paused: share.paused === true,
     member: { id: member.id, name: member.name },
-    requests: (share.requests ?? [])
-      .filter(request => request.guestId === member.id)
-      .slice(-30)
-      .map(request => ({
-        id: request.id,
-        text: request.text,
-        status: request.status,
-        createdAt: request.createdAt,
-        reply: request.reply,
-        error: guestErrorLine(request.error),
-        commit: request.commit,
-      })),
+    requests: (share.requests ?? []).slice(-80).map(chatMessage),
   })
 
   // Participant side: memberships this installation pulled from other hosts.
@@ -1444,24 +1443,11 @@ function registerRoutes(ctx, runtime, settings) {
       }
       const op = String(body.op ?? 'state')
       if (op === 'state') {
-        const mine = (share.requests ?? [])
-          .filter(request => request.guestId === guest.id)
-          .slice(-30)
-          .map(request => ({
-            id: request.id,
-            text: request.text,
-            status: request.status,
-            createdAt: request.createdAt,
-            reply: request.reply,
-            error: guestErrorLine(request.error),
-            commit: request.commit,
-            commitError: request.commitError === undefined ? undefined : 'The change could not be committed; the owner can see why.',
-          }))
         sendJson(res, 200, {
           ok: true,
           share: { label: share.label, paused: share.paused === true },
           guest: { name: guest.name },
-          requests: mine,
+          requests: (share.requests ?? []).slice(-80).map(chatMessage),
         })
         return
       }
@@ -1646,24 +1632,11 @@ function startSurface(runtime, settings, localSecret) {
       const identity = guest !== undefined ? guest : { id: member.id, name: member.name }
       const op = String(body.op ?? 'state')
       if (op === 'state') {
-        const mine = (share.requests ?? [])
-          .filter(request => request.guestId === identity.id)
-          .slice(-30)
-          .map(request => ({
-            id: request.id,
-            text: request.text,
-            status: request.status,
-            createdAt: request.createdAt,
-            reply: request.reply,
-            error: guestErrorLine(request.error),
-            commit: request.commit,
-            commitError: request.commitError === undefined ? undefined : 'The change could not be committed; the owner can see why.',
-          }))
         sendJson(res, 200, {
           ok: true,
           share: { label: share.label, paused: share.paused === true },
           guest: { name: identity.name },
-          requests: mine,
+          requests: (share.requests ?? []).slice(-80).map(chatMessage),
         })
         return
       }

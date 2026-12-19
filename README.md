@@ -30,10 +30,10 @@ re-binding the DSH UI (`dsh web --host`) or restarting it. The DSH interface sta
 ## Guest flow
 
 1. Admin page (or the GUI pill) → pick a directory → **创建链接**.
-2. Send the guest link. They open it, type a request; the plugin queues it, drives the agent in a
-   Session bound to that directory (title `Colab · <name>`), records the answer, and commits every
-   change under the guest's name.
-3. The guest page shows status, the answer, and `sha · files · +/−`.
+2. Send the guest link. They open it and chat. The plugin queues each message, drives one shared
+   Session for that folder (title `Colab · <name>`), records the answer, and commits file changes
+   under the speaker's name.
+3. The guest page is the room chat: everyone's messages, the agent's replies, and `sha · files · +/−`.
 
 ## Room flow (both sides have DSH)
 
@@ -42,7 +42,7 @@ re-binding the DSH UI (`dsh web --host`) or restarting it. The DSH interface sta
 2. The other person installs this plugin in their profile, opens `http://127.0.0.1:4311/join`,
    pastes the invite, picks a local directory and a name, and joins. The host writes a member token
    (SHA-256 stored) and the plugin downloads the snapshot into the local directory.
-3. They can send requests from the join page; the answers and commits come back there.
+3. The join page is the same chat room. Messages stay in one Session, so the agent keeps the context.
 4. Their local copy is a real working tree: their own DSH agent can work in it. Pushing those edits
    back (ChangeSet → review → `git apply`) is **stage 3**, not implemented yet.
 
@@ -76,7 +76,7 @@ possibly degraded mode rather than failing to load.
   left on, message `colab(<guest>): <first 60 characters>`, author and committer set to the guest
   (`colab+<id>@dsh.local`). Nothing is committed when the turn changed no file. If the folder was
   already dirty, the answer still comes back and the owner sees why there is no commit.
-- Each guest and each room member has their own Session, so one person's requests are not sitting in another person's transcript.
+- One Session is shared by the room, so the next message can refer to what was already said.
 - **回退** creates a `git revert` commit; history is never rewritten.
 
 ## Security

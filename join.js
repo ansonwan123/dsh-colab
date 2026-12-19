@@ -50,15 +50,16 @@ export function joinPage(defaults) {
   .name { font-weight: 600; }
   .path { font: 12px/1.4 ui-monospace,Menlo,Consolas,monospace; color: var(--muted); word-break: break-all; margin: 2px 0 10px; }
   .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--code); color: var(--muted); }
-  .list { margin: 8px 0 0; padding: 0; list-style: none; }
-  .list li { padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
-  .list li:last-child { border-bottom: 0; }
-  .reply { color: var(--muted); white-space: pre-wrap; margin-top: 3px; }
+  .chat { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; padding: 8px 2px 4px; }
+  .bubble { max-width: 86%; border-radius: 14px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; }
+  .bubble.mine { align-self: flex-end; background: var(--text); color: var(--bg); }
+  .bubble.them, .bubble.agent { align-self: flex-start; background: var(--code); }
+  .who { font-size: 11px; opacity: .7; margin-bottom: 3px; }
+  .meta { font-size: 11px; opacity: .7; margin-top: 4px; }
 </style></head>
 <body><div class="shell">
   <h1>dsh-colab · 加入共享</h1>
-  <p class="sub">粘贴主人给你的邀请字符串，选一个本地空目录；插件会把共享目录的快照拉到本机，
-  之后你在这个页面提的请求由主人的 agent 执行。</p>
+  <p class="sub">粘贴邀请并加入后，这里就是聊天室。大家看到同一段对话，主人的 DSH 会记住上下文。</p>
 
   <div class="card">
     <div class="field"><div class="label">邀请</div><textarea id="invite" placeholder="粘贴邀请字符串（colab-room/1）"></textarea></div>
@@ -144,10 +145,18 @@ export function joinPage(defaults) {
   function render(list, state) {
     if (!list.rooms.length) { roomsBox.innerHTML = '<span class="muted">还没有加入任何共享。</span>'; return }
     roomsBox.innerHTML = list.rooms.map(function (room) {
-      var reqs = (room.requests || []).slice(-8).reverse().map(function (r) {
-        return '<li><div>' + esc(r.text) + ' <span class="badge">' + esc(r.status) + '</span></div>'
-          + (r.reply ? '<div class="reply">' + esc(r.reply.slice(0, 400)) + '</div>' : '')
-          + (r.error ? '<div class="err">' + esc(r.error) + '</div>' : '') + '</li>'
+      var chat = (room.requests || []).map(function (r) {
+        var mine = r.guestName === room.name
+        var html = '<div class="bubble ' + (mine ? 'mine' : 'them') + '"><div class="who">' + esc(r.guestName || 'guest') + '</div>' + esc(r.text) + '</div>'
+        if (r.reply || r.error || r.status === 'queued' || r.status === 'running') {
+          html += '<div class="bubble agent"><div class="who">DSH</div>'
+            + (r.reply ? esc(r.reply) : '')
+            + (r.error ? '<div class="err">' + esc(r.error) + '</div>' : '')
+            + (r.status === 'queued' || r.status === 'running' ? '<div class="meta">agent 正在回复…</div>' : '')
+            + (r.commit && r.commit.short ? '<div class="meta">' + esc(r.commit.short) + '</div>' : '')
+            + '</div>'
+        }
+        return html
       }).join('')
       var draft = state.drafts[room.roomId] || ''
       return '<div class="room" data-id="' + esc(room.roomId) + '">'
@@ -157,8 +166,8 @@ export function joinPage(defaults) {
         + '<span class="badge">' + esc(room.bytesText) + '</span>'
         + '<button data-act="sync" style="margin-left:auto">重新同步</button></div>'
         + '<div class="path">' + esc(room.dir) + '</div>'
-        + '<div class="row"><input data-req placeholder="向主人的 agent 提一个请求…" style="flex:1 1 320px" value="' + esc(draft) + '"><button data-act="send">发送</button></div>'
-        + (reqs ? '<ul class="list">' + reqs + '</ul>' : '')
+        + '<div class="chat" data-chat>' + (chat || '<span class="muted">还没有消息。在下面说一句。</span>') + '</div>'
+        + '<div class="row" style="margin-top:8px"><input data-req placeholder="给聊天室发消息…" style="flex:1 1 320px" value="' + esc(draft) + '"><button data-act="send">发送</button></div>'
         + '</div>'
     }).join('')
   }

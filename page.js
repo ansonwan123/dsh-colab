@@ -112,10 +112,12 @@ export function guestPage(input) {
   h1 { font-size: 19px; margin: 0; letter-spacing: -.01em; }
   .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--code); color: var(--muted); }
   .sub { color: var(--muted); font-size: 13px; margin: 0 0 22px; }
-  .thread { display: flex; flex-direction: column; gap: 14px; }
+  .thread { display: flex; flex-direction: column; gap: 10px; }
   .empty { color: var(--muted); font-size: 14px; padding: 28px 0; text-align: center; }
-  .msg { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
-  .msg.mine { background: transparent; border-style: dashed; }
+  .msg { max-width: 86%; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 10px 14px; }
+  .msg.mine { align-self: flex-end; background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  .msg.agent, .msg.them { align-self: flex-start; }
+  .msg.mine .who, .msg.mine .meta, .msg.mine .chip { color: inherit; opacity: .8; }
   .who { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .chip { font-size: 11px; line-height: 1; padding: 4px 7px; border-radius: 999px; border: 1px solid transparent; }
   .chip.queued, .chip.running { background: var(--warn-bg); color: var(--warn); }
@@ -152,13 +154,13 @@ export function guestPage(input) {
     <h1 id="title">${escapeHtml(share.label)}</h1>
     <span class="tag" id="mode">${share.paused === true ? 'paused' : 'shared folder'}</span>
   </header>
-  <p class="sub">Signed in as <strong>${escapeHtml(guest.name)}</strong>. Your requests go to the owner's DSH agent working in this folder; answers and git commits come back here.</p>
+  <p class="sub">Signed in as <strong>${escapeHtml(guest.name)}</strong>. This is the room chat. Everyone here sees the same conversation, and the DSH agent keeps the context.</p>
   <div id="banner"></div>
   <div class="thread" id="thread"><div class="empty">Nothing yet — describe what you need below.</div></div>
 </div>
 <div class="composer">
   <div class="composer-inner">
-    <textarea id="input" placeholder="Ask the agent to change, explain, or build something in this folder…" rows="2"></textarea>
+    <textarea id="input" placeholder="Message the room…" rows="2"></textarea>
     <div class="row">
       <span class="hint"><span id="count">0</span>/4000 · Ctrl + Enter to send</span>
       <button id="send" type="button">Send</button>
@@ -216,26 +218,32 @@ export function guestPage(input) {
 
   function render() {
     if (!requests.length) {
-      thread.innerHTML = '<div class="empty">Nothing yet — describe what you need below.</div>'
+      thread.innerHTML = '<div class="empty">No messages yet. Say hello below.</div>'
       return
     }
+    var stick = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
     var html = ''
     for (var i = 0; i < requests.length; i += 1) {
       var item = requests[i]
-      html += '<div class="msg mine"><div class="who"><strong>' + escape(boot.guest) + '</strong>' + chip(item.status) + '<span>' + when(item.createdAt) + '</span></div>'
-      html += '<div class="text">' + escape(item.text) + '</div>'
-      if (item.reply) html += '<div class="reply">' + escape(plain(item.reply)) + '</div>'
-      var meta = ''
-      if (item.commit && item.commit.short) {
-        meta += '<code>' + escape(item.commit.short) + '</code><span>' + escape(String(item.commit.files || 0)) + ' file(s), +' + escape(String(item.commit.insertions || 0)) + ' −' + escape(String(item.commit.deletions || 0)) + '</span>'
+      var mine = item.guestName === boot.guest
+      html += '<div class="msg ' + (mine ? 'mine' : 'them') + '"><div class="who"><strong>' + escape(item.guestName || 'guest') + '</strong>' + chip(item.status) + '<span>' + when(item.createdAt) + '</span></div>'
+      html += '<div class="text">' + escape(item.text) + '</div></div>'
+      if (item.reply || item.error || item.status === 'queued' || item.status === 'running') {
+        html += '<div class="msg agent"><div class="who"><strong>DSH</strong></div>'
+        if (item.reply) html += '<div class="text">' + escape(plain(item.reply)) + '</div>'
+        var meta = ''
+        if (item.commit && item.commit.short) {
+          meta += '<code>' + escape(item.commit.short) + '</code><span>' + escape(String(item.commit.files || 0)) + ' file(s), +' + escape(String(item.commit.insertions || 0)) + ' −' + escape(String(item.commit.deletions || 0)) + '</span>'
+        }
+        if (item.error) meta += '<span class="error">' + escape(item.error) + '</span>'
+        if (item.commitError) meta += '<span class="error">commit failed: ' + escape(item.commitError) + '</span>'
+        if (item.status === 'queued' || item.status === 'running') meta += '<span>agent working…</span>'
+        if (meta) html += '<div class="meta">' + meta + '</div>'
+        html += '</div>'
       }
-      if (item.error) meta += '<span class="error">' + escape(item.error) + '</span>'
-      if (item.commitError) meta += '<span class="error">commit failed: ' + escape(item.commitError) + '</span>'
-      if (item.status === 'queued' || item.status === 'running') meta += '<span>waiting for the agent…</span>'
-      if (meta) html += '<div class="meta">' + meta + '</div>'
-      html += '</div>'
     }
     thread.innerHTML = html
+    if (stick) window.scrollTo(0, document.body.scrollHeight)
   }
 
   function escape(value) {
