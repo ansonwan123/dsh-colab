@@ -316,6 +316,7 @@ function identityEnv(identity) {
 const GUEST_ERRORS = new Set([
   'The turn did not finish before the deadline.',
   'The agent needs the owner to answer a question in the DSH window.',
+  'Stopped by user.',
 ])
 
 /** One guest-facing failure line, without internal details. */
@@ -670,6 +671,7 @@ function guestLink(base, shareId, token) {
 /** Create the share runtime: storage, queue, agent driving, and git. */
 function createRuntime(ctx, settings, store) {
   const running = new Set()
+  const activeAborts = new Map()
   const listeners = new Map()
   const started = Date.now()
   const originState = { base: undefined }
@@ -987,6 +989,7 @@ function createRuntime(ctx, settings, store) {
     const beforeSnap = repo !== undefined ? await snapshotWorktree(share.dir) : undefined
 
     const followAbort = new AbortController()
+    activeAborts.set(share.id, followAbort)
     let followTask = Promise.resolve()
 
     try {
@@ -1079,26 +1082,33 @@ function createRuntime(ctx, settings, store) {
         ? await waitForTurn(service, sessionId, afterSeq, deadline)
         : await pollTurn(service, sessionId, afterSeq, deadline)
       const finalText = turn.text !== '' ? turn.text : (typeof request.reply === 'string' ? request.reply : '')
-      request.reply = finalText !== '' ? finalText : '（The agent finished this step without a text answer.)'
-      if (turn.ok !== true) {
+      if (request.cancelled === true) {
+        if (finalText !== '') request.reply = finalText
         request.status = 'failed'
-        request.error = 'The turn did not finish before the deadline.'
-      } else if (turn.reason === 'input-required') {
-        request.status = 'needs-owner'
-        request.error = 'The agent needs the owner to answer a question in the DSH window.'
+        request.error = 'Stopped by user.'
       } else {
-        request.status = 'done'
+        request.reply = finalText !== '' ? finalText : '（The agent finished this step without a text answer.)'
+        if (turn.ok !== true) {
+          request.status = 'failed'
+          request.error = 'The turn did not finish before the deadline.'
+        } else if (turn.reason === 'input-required') {
+          request.status = 'needs-owner'
+          request.error = 'The agent needs the owner to answer a question in the DSH window.'
+        } else {
+          request.status = 'done'
+        }
       }
     } catch (error) {
       request.status = 'failed'
-      request.error = messageOf(error)
+      request.error = request.cancelled === true ? 'Stopped by user.' : messageOf(error)
     } finally {
+      if (activeAborts.get(share.id) === followAbort) activeAborts.delete(share.id)
       followAbort.abort()
       await followTask.catch(() => {})
       request.activity = undefined
     }
 
-    if (settings.git && repo !== undefined) {
+    if (settings.git && repo !== undefined && request.cancelled !== true) {
       if (beforeSnap === undefined) {
         request.commitError = 'git status failed, so this request was not committed.'
       } else {
@@ -1201,6 +1211,35 @@ function createRuntime(ctx, settings, store) {
     emit(share.id, { type: 'state' })
     void pump(share.id).catch(error => console.warn(`[colab] queue failed: ${messageOf(error)}`))
     return { ok: true, request }
+  }
+
+  /** Stop the currently running agent turn and cancel queued requests in one share. */
+  const cancelShare = (share) => {
+    let stopped = 0
+    const now = Date.now()
+    for (const request of share.requests ?? []) {
+      if (request.status === 'running' || request.status === 'queued') {
+        request.cancelled = true
+        request.status = 'failed'
+        request.error = 'Stopped by user.'
+        request.activity = undefined
+        request.finishedAt = now
+        stopped += 1
+      }
+    }
+    const abort = activeAborts.get(share.id)
+    if (abort !== undefined) abort.abort()
+    const service = controller()
+    if (service !== undefined && typeof service.cancel === 'function' && typeof share.sessionId === 'string' && share.sessionId !== '') {
+      try {
+        service.cancel({ sessionId: share.sessionId })
+      } catch {
+        // Session may already be idle.
+      }
+    }
+    store.save()
+    emit(share.id, { type: 'state' })
+    return { ok: true, stopped }
   }
 
   /** Remove one share and its links. */
@@ -1478,6 +1517,13 @@ function createRuntime(ctx, settings, store) {
     const room = joined.rooms[String(roomId ?? '')]
     if (room === undefined) throw new Error('That room is not joined here.')
     return peerJson(`${room.host}/room/request`, { method: 'POST', body: { text } }, room.token)
+  }
+
+  /** Cancel the active agent turn in a joined room. */
+  const cancelRoom = async (roomId) => {
+    const room = joined.rooms[String(roomId ?? '')]
+    if (room === undefined) throw new Error('That room is not joined here.')
+    return peerJson(`${room.host}/room/cancel`, { method: 'POST', body: {} }, room.token)
   }
 
   /** Remove one joined room from local state without touching its files. */
@@ -1763,6 +1809,7 @@ function createRuntime(ctx, settings, store) {
     createShare,
     removeShare,
     submit,
+    cancelShare,
     status,
     resumeQueues,
     originState,
@@ -1775,6 +1822,7 @@ function createRuntime(ctx, settings, store) {
     listRooms,
     syncRoom,
     requestRoom,
+    cancelRoom,
     leaveRoom,
     roomFiles,
     roomFilePreview,
@@ -1994,6 +2042,10 @@ function registerRoutes(ctx, runtime, settings) {
       if (op === 'submit') {
         const result = runtime.submit(share, guest, body.text)
         sendJson(res, result.ok === true ? 200 : 409, result)
+        return
+      }
+      if (op === 'cancel') {
+        sendJson(res, 200, runtime.cancelShare(share))
         return
       }
       if (op === 'files') {
@@ -2441,6 +2493,10 @@ function startSurface(runtime, settings, localSecret) {
         sendJson(res, result.ok === true ? 200 : 409, result)
         return
       }
+      if (op === 'cancel') {
+        sendJson(res, 200, runtime.cancelShare(share))
+        return
+      }
       if (op === 'files') {
         const manifest = await buildManifest(share.dir, settings.room)
         sendJson(res, 200, { ok: true, files: manifest.files, totalBytes: manifest.totalBytes, bytesText: bytesText(manifest.totalBytes) })
@@ -2598,6 +2654,16 @@ function startSurface(runtime, settings, localSecret) {
       return
     }
 
+    if (path === '/room/cancel' && method === 'POST') {
+      const found = runtime.findMember(bearerToken(req))
+      if (found === undefined) {
+        sendJson(res, 403, { ok: false, message: 'This member token is not valid any more.' })
+        return
+      }
+      sendJson(res, 200, runtime.cancelShare(found.share))
+      return
+    }
+
     sendJson(res, 404, { ok: false, code: 'not-found', message: 'No such route.' })
   }
 
@@ -2663,6 +2729,11 @@ async function adminOp(runtime, settings, op, url, req) {
     if (share === undefined) return { ok: false, message: 'That share is gone.' }
     const ownerName = String(body.name ?? '').trim().slice(0, 60) || 'Owner'
     return runtime.submit(share, { id: 'owner', name: ownerName }, body.text)
+  }
+  if (op === 'cancel') {
+    const share = runtime.shareOf(String(body.shareId ?? ''))
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    return runtime.cancelShare(share)
   }
 
   if (op === 'share') {
@@ -2731,6 +2802,7 @@ async function joinedOp(runtime, op, url, req) {
   if (op === 'join') return runtime.joinRoom(body)
   if (op === 'sync') return runtime.syncRoom(body.roomId)
   if (op === 'request') return runtime.requestRoom(body.roomId, body.text)
+  if (op === 'cancel') return runtime.cancelRoom(body.roomId)
   if (op === 'save') return runtime.saveJoinedFile(body.roomId, body)
   if (op === 'push-local') return runtime.pushLocalFile(body.roomId, body.path, body.message)
   if (op === 'leave') return runtime.leaveRoom(body.roomId)

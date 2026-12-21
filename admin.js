@@ -275,6 +275,7 @@ ${PANE_CSS}
     <div class="composer-wrap" id="composerWrap" style="display:none">
       <div class="composer">
         <textarea id="input" rows="1" placeholder="以主人身份在聊天室发言…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button class="btn danger" id="stopAgentBtn" type="button" style="display:none;border-color:var(--bad)">⏹ 停止</button>
         <button class="btn primary" id="sendBtn" type="button">发送</button>
       </div>
     </div>
@@ -520,6 +521,8 @@ ${PANE_SCRIPT}
     var share = activeShare()
     if (!share) return
     var shouldStick = forceScroll || nearBottom()
+    var isBusy = messages.some(function (m) { return m.status === 'queued' || m.status === 'running' })
+    var sab = $('stopAgentBtn'); if (sab) sab.style.display = isBusy ? 'inline-flex' : 'none'
     if (!messages.length) {
       if (!inner.querySelector('.empty-state')) inner.innerHTML = '<div class="empty-state"><h2>' + esc(share.label) + '</h2><p>还没有对话。点右上角「共享 / 邀请」发给别人，或在下面直接和 DSH 对话。</p></div>'
       return
@@ -781,6 +784,13 @@ ${PANE_SCRIPT}
   $('refreshFiles').onclick = loadFiles
   $('fileFilter').oninput = renderFiles
   $('sendBtn').onclick = sendOwnerChat
+  $('stopAgentBtn').onclick = function () {
+    var s = activeShare(); if (!s) return
+    $('stopAgentBtn').disabled = true
+    api('cancel', { shareId: s.id }).then(function () {
+      showToast('ok', '已停止 Agent')
+    }).catch(function (e) { showToast('err', e.message) }).then(function () { $('stopAgentBtn').disabled = false })
+  }
   $('input').addEventListener('input', function () {
     var el = $('input')
     el.style.height = 'auto'

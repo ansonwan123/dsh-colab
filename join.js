@@ -310,6 +310,7 @@ ${PANE_CSS}
     <div class="composer-wrap" id="composerWrap" style="display:none">
       <div class="composer">
         <textarea id="input" rows="1" placeholder="在聊天室里发消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button class="btn danger" id="stopAgentBtn" type="button" style="display:none;border-color:var(--bad)">⏹ 停止</button>
         <button class="btn primary" id="sendBtn" type="button">发送</button>
       </div>
       <div class="composer-hint">
@@ -605,6 +606,8 @@ ${PANE_SCRIPT}
       return !messages.some(function (m) { return m.text === opt.text && m.createdAt >= opt.createdAt - 15000 })
     })
     var combined = messages.concat(optimistic)
+    var isBusy = combined.some(function (m) { return m.status === 'queued' || m.status === 'running' })
+    var sab = $('stopAgentBtn'); if (sab) sab.style.display = isBusy ? 'inline-flex' : 'none'
 
     if (!combined.length) {
       if (!inner.querySelector('.empty-state')) {
@@ -870,6 +873,15 @@ ${PANE_SCRIPT}
   $('refreshFiles').onclick = loadFiles
   $('fileFilter').oninput = renderFiles
   $('sendBtn').onclick = sendMessage
+  $('stopAgentBtn').onclick = function () {
+    if (!activeId) return
+    $('stopAgentBtn').disabled = true
+    api('cancel', { roomId: activeId }).then(function () {
+      optimistic = []
+      showToast('ok', '已停止 Agent')
+      fallbackPoll(activeId)
+    }).catch(function (e) { showToast('err', e.message) }).then(function () { $('stopAgentBtn').disabled = false })
+  }
 
   $('input').addEventListener('input', function () {
     var el = $('input')

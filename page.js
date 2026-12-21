@@ -254,6 +254,7 @@ ${PANE_CSS}
     <div class="composer-wrap">
       <div class="composer">
         <textarea id="input" placeholder="Message the room… (Enter to send, Shift+Enter for newline)" rows="1"></textarea>
+        <button class="btn" id="stopBtn" type="button" style="display:none;color:var(--bad);border-color:var(--bad)">⏹ Stop</button>
         <button class="btn primary" id="send" type="button">Send</button>
       </div>
       <div class="hint">
@@ -463,6 +464,8 @@ ${PANE_SCRIPT}
       return !requests.some(function (m) { return m.text === opt.text && m.createdAt >= opt.createdAt - 15000 })
     })
     var combined = requests.concat(optimistic)
+    var isBusy = combined.some(function (m) { return m.status === 'queued' || m.status === 'running' })
+    var sb = $('stopBtn'); if (sb) sb.style.display = isBusy ? 'inline-flex' : 'none'
     if (!combined.length) {
       if (!thread.querySelector('.empty')) thread.innerHTML = '<div class="empty">No messages yet. Say hello below.</div>'
       return
@@ -620,6 +623,13 @@ ${PANE_SCRIPT}
     }
   })
   $('send').onclick = submit
+  $('stopBtn').onclick = function () {
+    $('stopBtn').disabled = true
+    api('cancel').then(function () {
+      optimistic = []
+      return loadState(false)
+    }).catch(function (e) { setBanner(e.message) }).then(function () { $('stopBtn').disabled = false })
+  }
   $('refreshFiles').onclick = loadFiles
   $('fileFilter').oninput = renderFiles
 
