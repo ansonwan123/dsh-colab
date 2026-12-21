@@ -251,9 +251,11 @@ ${PANE_CSS}
     <div class="topbar">
       <span class="top-title" id="topTitle">尚未选择共享</span>
       <span class="pill warn" id="pausedPill" style="display:none">已暂停</span>
+      <span class="pill" id="scopePill" style="display:none"></span>
       <span class="pill path" id="pathPill" style="display:none"></span>
       <div class="top-actions" id="topActions" style="display:none">
         <button class="btn primary" id="shareBtn" type="button">共享 / 邀请</button>
+        <button class="btn" id="scopeBtn" type="button">权限限制</button>
         <button class="btn" id="historyBtn" type="button">版本历史</button>
         <button class="btn" id="pauseBtn" type="button">暂停</button>
         <button class="btn danger" id="stopBtn" type="button">停止共享</button>
@@ -612,13 +614,21 @@ ${PANE_SCRIPT}
     if (!s) {
       $('topTitle').textContent = '尚未选择共享'
       $('pausedPill').style.display = 'none'
+      $('scopePill').style.display = 'none'
       $('pathPill').style.display = 'none'
       $('topActions').style.display = 'none'
       $('composerWrap').style.display = 'none'
       return
     }
+    var strict = s.folderOnly !== false
     $('topTitle').textContent = s.label
     $('pausedPill').style.display = s.paused ? 'inline-flex' : 'none'
+    $('scopePill').style.display = 'inline-flex'
+    $('scopePill').textContent = strict ? '🔒 仅限本文件夹' : '⚠️ 完整权限'
+    $('scopePill').className = 'pill' + (strict ? '' : ' warn')
+    $('scopePill').style.background = strict ? 'var(--ok-bg)' : ''
+    $('scopePill').style.color = strict ? 'var(--ok)' : ''
+    $('scopeBtn').textContent = strict ? '放开权限' : '锁定到本文件夹'
     $('pathPill').textContent = s.dir
     $('pathPill').style.display = 'inline-flex'
     $('topActions').style.display = 'flex'
@@ -752,6 +762,15 @@ ${PANE_SCRIPT}
   $('pauseBtn').onclick = function () {
     var s = activeShare(); if (!s) return
     api('pause', { shareId: s.id, paused: !s.paused }).then(function () { return loadStatus() }).catch(function (e) { showToast('err', e.message) })
+  }
+  $('scopeBtn').onclick = function () {
+    var s = activeShare(); if (!s) return
+    var next = s.folderOnly === false
+    if (!next && !confirm('确定要关闭「仅限本文件夹」吗？关闭后访客可通过 Agent 使用终端、联网和读取本机其他目录。')) return
+    api('restrict', { shareId: s.id, folderOnly: next }).then(function () {
+      showToast('ok', next ? '已锁定：Agent 只能访问本共享文件夹' : '已放开：Agent 使用完整权限')
+      return loadStatus()
+    }).catch(function (e) { showToast('err', e.message) })
   }
   $('stopBtn').onclick = function () {
     var s = activeShare(); if (!s) return

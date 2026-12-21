@@ -7,10 +7,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ensureRepo } from './index.js'
 import {
+  checkColabToolCall,
   commitDecision,
   decodeInvite,
   encodeInvite,
+  extractPatchPaths,
   ignoredRelative,
+  isPathInsideRoot,
   prepareTarget,
   readChunk,
   removeRegularFile,
@@ -120,6 +123,46 @@ test('a new share commits the folder and leaves .env out of git', async () => {
     assert.doesNotMatch(names.stdout, /\.env/)
     const status = await git('git', ['status', '--porcelain'], { cwd: dir })
     assert.equal(status.stdout.trim(), '')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('folder-only tool guard keeps reads, edits, patches, and shell strictly scoped', async () => {
+  const dir = await tempDir()
+  const sibling = `${dir}-other`
+  try {
+    await mkdir(join(dir, 'notes'), { recursive: true })
+    await writeFile(join(dir, 'notes', 'a.md'), 'hi')
+
+    assert.equal(isPathInsideRoot(dir, 'notes/a.md'), true)
+    assert.equal(isPathInsideRoot(dir, join(dir, 'notes', 'b.md')), true)
+    assert.equal(isPathInsideRoot(dir, '../outside.txt'), false)
+    assert.equal(isPathInsideRoot(dir, join(sibling, 'secret.txt')), false)
+    assert.equal(isPathInsideRoot(dir, '.git/hooks/pre-commit'), false)
+
+    assert.equal(checkColabToolCall(dir, 'read', { file_path: 'notes/a.md' }), undefined)
+    assert.equal(checkColabToolCall(dir, 'write', { file_path: join(dir, 'notes', 'new.md') }), undefined)
+    assert.equal(checkColabToolCall(dir, 'grep', { pattern: 'hi' }), undefined)
+    assert.equal(checkColabToolCall(dir, 'grep', { pattern: 'hi', path: 'notes' }), undefined)
+    assert.equal(checkColabToolCall(dir, 'document_render', { input: 'report.docx' }), undefined)
+    assert.equal(checkColabToolCall(dir, 'todo_write', { todos: [] }), undefined)
+
+    assert.match(checkColabToolCall(dir, 'read', { file_path: '../secret.txt' }), /outside/)
+    assert.match(checkColabToolCall(dir, 'write', { file_path: join(sibling, 'pwn.txt') }), /outside/)
+    assert.match(checkColabToolCall(dir, 'write', { file_path: '.git/config' }), /outside/)
+    assert.match(checkColabToolCall(dir, 'write', { file_path: 'notes/a.md', sandbox_permissions: 'danger-full-access' }), /escalation/)
+    assert.match(checkColabToolCall(dir, 'grep', { pattern: 'key', path: 'C:\\Users\\chiwa\\.ssh' }), /outside/)
+
+    const goodPatch = '*** Begin Patch\n*** Update File: notes/a.md\n@@\n-hi\n+hello\n*** End Patch'
+    const badPatch = '*** Begin Patch\n*** Update File: notes/a.md\n*** Add File: ../escape.txt\n+bad\n*** End Patch'
+    assert.deepEqual(extractPatchPaths(badPatch), ['notes/a.md', '../escape.txt'])
+    assert.equal(checkColabToolCall(dir, 'apply_patch', { input: goodPatch }), undefined)
+    assert.match(checkColabToolCall(dir, 'apply_patch', { input: badPatch }), /outside/)
+
+    assert.match(checkColabToolCall(dir, 'pwsh', { command: 'dir C:\\' }), /disabled/)
+    assert.match(checkColabToolCall(dir, 'web_search', { search_term: 'test' }), /disabled/)
+    assert.match(checkColabToolCall(dir, 'session_query', { query: 'secret' }), /disabled/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

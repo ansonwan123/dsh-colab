@@ -42,6 +42,7 @@ import {
   ROOM_CHUNK_BYTES,
   ROOM_PROTOCOL,
   buildManifest,
+  checkColabToolCall,
   commitDecision,
   decodeInvite,
   encodeInvite,
@@ -699,6 +700,7 @@ function createRuntime(ctx, settings, store) {
       label: share.label,
       createdAt: share.createdAt,
       paused: share.paused === true,
+      folderOnly: share.folderOnly !== false,
       sessionId: share.sessionId,
       pending: pendingCount(share),
       room: { enabled: isRecord(share.room) && share.room.enabled === true, members: Object.keys(share.room?.members ?? {}).length },
@@ -718,6 +720,18 @@ function createRuntime(ctx, settings, store) {
     return service.state({ sessionId }, AbortSignal.timeout(8000)).catch(() => undefined)
   }
 
+  /** Pin a Colab session to DSH's workspace-write preset when available. */
+  const pinWorkspaceWrite = (sessionId) => {
+    try {
+      const presets = ctx.get('permissionPresets')
+      if (presets !== undefined && typeof presets.setPreset === 'function') {
+        presets.setPreset({ sessionId, preset: 'workspace-write' })
+      }
+    } catch {
+      // Older DSH hosts or persisted-only sessions ignore preset pinning.
+    }
+  }
+
   /**
    * One Session for the whole room, so later messages see the earlier chat.
    * `created` is true when this call had to open a new Session.
@@ -731,11 +745,15 @@ function createRuntime(ctx, settings, store) {
     if (typeof share.sessionId === 'string' && share.sessionId !== '') {
       if (typeof service.state !== 'function') return { sessionId: share.sessionId, created: false }
       const state = await readSessionState(service, share.sessionId)
-      if (state !== undefined) return { sessionId: share.sessionId, created: false }
+      if (state !== undefined) {
+        if (share.folderOnly !== false) pinWorkspaceWrite(share.sessionId)
+        return { sessionId: share.sessionId, created: false }
+      }
       share.sessionId = undefined
     }
     const created = await service.create({ cwd: share.dir })
     share.sessionId = created.sessionId
+    if (share.folderOnly !== false) pinWorkspaceWrite(created.sessionId)
     try {
       const title = `Colab · ${share.label}`.replace(/[\r\n]/g, ' ').slice(0, 80)
       await service.rename({ sessionId: created.sessionId, title })
@@ -744,6 +762,22 @@ function createRuntime(ctx, settings, store) {
     }
     store.save()
     return { sessionId: created.sessionId, created: true }
+  }
+
+  /** Look up which share owns a live Session id (for tool confinement). */
+  const shareForSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    for (const share of Object.values(store.state.shares ?? {})) {
+      if (!isRecord(share)) continue
+      if (share.sessionId === sessionId) return share
+      for (const guest of Object.values(share.guests ?? {})) {
+        if (isRecord(guest) && guest.sessionId === sessionId) return share
+      }
+      for (const member of Object.values(share.room?.members ?? {})) {
+        if (isRecord(member) && member.sessionId === sessionId) return share
+      }
+    }
+    return undefined
   }
 
   /** Recent answered turns, used only when a new Session has no transcript yet. */
@@ -756,8 +790,11 @@ function createRuntime(ctx, settings, store) {
   /** The chat line one message becomes in the room Session. */
   const promptText = (share, request, includeHistory) => {
     const history = includeHistory ? recentChat(share, request.id) : ''
+    const scopeLine = share.folderOnly !== false
+      ? `You are strictly confined to "${share.dir}" (tools cannot read or write outside it, and shell/web/cross-session tools are disabled).`
+      : `Work inside "${share.dir}".`
     const opening = includeHistory
-      ? `You are the DSH agent in the chat room "${share.label}". People talk here in order, and you answer in the same chat. Work inside "${share.dir}". Answer in the speaker's language. File changes are committed under the speaker's name.\n\n${history === '' ? '' : `Recent chat:\n${history}\n\n`}`
+      ? `You are the DSH agent in the chat room "${share.label}". People talk here in order, and you answer in the same chat. ${scopeLine} Answer in the speaker's language. File changes are committed under the speaker's name.\n\n${history === '' ? '' : `Recent chat:\n${history}\n\n`}`
       : ''
     return `${opening}${request.guestName}: ${request.text}`
   }
@@ -1083,6 +1120,7 @@ function createRuntime(ctx, settings, store) {
       label: label.slice(0, 80),
       createdAt: Date.now(),
       paused: false,
+      folderOnly: true,
       guests: { [guest.id]: guest },
       requests: [],
     }
@@ -1652,6 +1690,7 @@ function createRuntime(ctx, settings, store) {
     emit,
     chatMessage,
     findMember,
+    shareForSession,
     shareView,
     logCommits,
     revertCommit,
@@ -2549,6 +2588,13 @@ async function adminOp(runtime, settings, op, url, req) {
     runtime.save()
     return { ok: true, share: runtime.shareView(share) }
   }
+  if (op === 'restrict') {
+    const share = runtime.shareOf(String(body.shareId ?? ''))
+    if (share === undefined) return { ok: false, message: 'That share is gone.' }
+    share.folderOnly = body.folderOnly !== false
+    runtime.save()
+    return { ok: true, share: runtime.shareView(share) }
+  }
   if (op === 'revoke') {
     if (runtime.removeShare(String(body.shareId ?? '')) !== true) return { ok: false, message: 'That share is gone.' }
     return { ok: true }
@@ -2603,6 +2649,17 @@ export function apply(ctx, config = {}) {
   const store = createStore(settings.stateFile)
   const runtime = createRuntime(ctx, settings, store)
   registerRoutes(ctx, runtime, settings)
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (toolCtx) => {
+      if (typeof toolCtx.tools?.guard !== 'function') return
+      toolCtx.effect(() => toolCtx.tools.guard((exec) => {
+        const sid = exec.agent?.session?.id ?? exec.agent?.id
+        const share = runtime.shareForSession(sid)
+        if (share === undefined || share.folderOnly === false) return undefined
+        return checkColabToolCall(share.dir, exec.name, exec.arguments)
+      }), 'dsh-colab: folder-only tool guard')
+    })
+  }
   ctx.effect(() => startSurface(runtime, settings, localSecret), 'dsh-colab: sharing surface')
   // One delayed sweep: state is on disk, but any turn the previous process was
   // driving is gone, and a queued request may have arrived just before shutdown.

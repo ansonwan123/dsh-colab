@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises'
 import { join, dirname, resolve, sep } from 'node:path'
 
@@ -376,4 +376,106 @@ export async function readChunk(path, offset, limit) {
   } finally {
     await handle.close()
   }
+}
+
+/** Resolve the closest existing ancestor via realpath so symlink/junction escapes are caught. */
+function realpathWithTail(target) {
+  const abs = resolve(target)
+  const tail = []
+  let probe = abs
+  for (;;) {
+    try {
+      const real = realpathSync(probe)
+      return tail.length === 0 ? real : join(real, ...tail)
+    } catch {
+      const parent = dirname(probe)
+      if (parent === probe) return abs
+      tail.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ''))
+      probe = parent
+    }
+  }
+}
+
+/**
+ * Whether `candidate` resolves inside `root` (and not into `.git` internals).
+ * Relative paths resolve against `root`; symlinks and Windows case differences are handled.
+ * @param root - absolute shared folder root.
+ * @param candidate - path supplied by an agent tool call.
+ * @returns true when the path stays strictly inside `root`.
+ */
+export function isPathInsideRoot(root, candidate) {
+  if (typeof candidate !== 'string' || candidate.trim() === '' || candidate.includes('\0')) return false
+  const rootReal = realpathWithTail(root)
+  const targetAbs = resolve(rootReal, candidate)
+  const targetReal = realpathWithTail(targetAbs)
+  const cmpRoot = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+  const cmpTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal
+  if (cmpTarget !== cmpRoot && !cmpTarget.startsWith(cmpRoot.endsWith(sep) ? cmpRoot : cmpRoot + sep)) {
+    return false
+  }
+  const rel = targetReal.slice(rootReal.length).replace(/^[\\/]+/, '')
+  if (rel === '') return true
+  const segments = rel.split(/[\\/]+/)
+  return !segments.some(seg => seg.toLowerCase() === '.git')
+}
+
+/** Extract every target file path named in an `apply_patch` input block. */
+export function extractPatchPaths(patchText) {
+  const paths = []
+  const lines = String(patchText ?? '').split(/\r?\n/)
+  for (const line of lines) {
+    const match = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s+(.+?)\s*$/.exec(line)
+    if (match !== null) paths.push(match[1])
+  }
+  return paths
+}
+
+const FOLDER_SAFE_NO_PATH_TOOLS = new Set(['todo_write', 'ask_user_question', 'present'])
+
+/**
+ * Check whether an agent tool call is permitted inside a `folderOnly` Colab share.
+ * Denies shell, network, cross-session, memory, MCP, and any path outside `shareDir`.
+ * @param shareDir - absolute shared directory.
+ * @param toolName - invoked tool name.
+ * @param rawArgs - parsed tool arguments.
+ * @returns undefined when allowed, or a denial reason string.
+ */
+export function checkColabToolCall(shareDir, toolName, rawArgs) {
+  const name = String(toolName ?? '')
+  const args = typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}
+  if (args.sandbox_permissions !== undefined && args.sandbox_permissions !== 'workspace-write') {
+    return `Colab folder-only mode refuses sandbox escalation (${String(args.sandbox_permissions)}).`
+  }
+  if (FOLDER_SAFE_NO_PATH_TOOLS.has(name)) return undefined
+
+  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit') {
+    if (!isPathInsideRoot(shareDir, args.file_path)) {
+      return `Access denied: "${String(args.file_path ?? '')}" is outside the shared folder.`
+    }
+    return undefined
+  }
+  if (name === 'apply_patch') {
+    const targets = extractPatchPaths(args.input)
+    if (targets.length === 0) return 'Access denied: apply_patch named no target file.'
+    for (const target of targets) {
+      if (!isPathInsideRoot(shareDir, target)) {
+        return `Access denied: patch target "${target}" is outside the shared folder.`
+      }
+    }
+    return undefined
+  }
+  if (name === 'grep' || name === 'glob') {
+    if (args.path !== undefined && !isPathInsideRoot(shareDir, args.path)) {
+      return `Access denied: search path "${String(args.path)}" is outside the shared folder.`
+    }
+    return undefined
+  }
+  if (name === 'document_render' || name === 'document_convert' || name === 'document_recalculate') {
+    if (!isPathInsideRoot(shareDir, args.input)) {
+      return `Access denied: document path "${String(args.input ?? '')}" is outside the shared folder.`
+    }
+    return undefined
+  }
+
+  return `Colab folder-only mode disabled tool "${name}". Only tools scoped to "${shareDir}" are allowed.`
 }
