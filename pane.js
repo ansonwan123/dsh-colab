@@ -489,12 +489,20 @@ export const PANE_SCRIPT = `
           + (opts.pushLocal ? '<button class="btn" data-pushlocal type="button">把我本机改好的这份文件推回主机</button>' : '')
           + '</div></div></div>'
       }
+      var extraUpload = p.kind === 'docx'
+        ? '<div style="padding:10px 14px;border-top:1px solid var(--line);background:var(--bg);font-size:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+          + '<span style="color:var(--muted)">或者直接上传本地 Word (.docx)：</span>'
+          + '<input type="file" accept=".docx" data-upfile style="font-size:12px;max-width:220px">'
+          + '<button class="btn" data-upbtn type="button">上传并提交</button>'
+          + (opts.pushLocal ? '<button class="btn" data-pushlocal type="button">推回本地修改</button>' : '')
+          + '</div>'
+        : ''
       return '<div class="ed-wrap">'
-        + '<textarea class="ed-area" id="fpEditor"></textarea>'
+        + '<textarea class="ed-area" id="fpEditor" placeholder="' + (p.kind === 'docx' ? '在这里直接输入 Word 文档内容（每行一个段落）…' : '') + '"></textarea>'
         + '<div class="ed-bar">'
         + '<input id="fpCommitMsg" placeholder="修改说明（可选，会写入 Git 提交）">'
         + '<button class="btn primary" id="fpSaveBtn" type="button">保存并提交</button>'
-        + '</div></div>'
+        + '</div>' + extraUpload + '</div>'
     }
 
     function renderBody() {
@@ -524,6 +532,7 @@ export const PANE_SCRIPT = `
               })
             }
           }
+          bindUploadWidget(body)
         } else {
           bindUploadWidget(body)
         }
@@ -546,6 +555,13 @@ export const PANE_SCRIPT = `
           + '<button class="btn" id="fpGoEdit" type="button">上传新版本 / 推回本地修改</button></div>'
           + '</div></div>'
         var ge = $('fpGoEdit'); if (ge) ge.onclick = function () { setTab('edit') }
+      } else if (previewData.kind === 'docx') {
+        var docxHint = '<div style="padding:8px 14px;border-bottom:1px solid var(--line);background:var(--bg);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px">'
+          + '<span>Word 文档文本预览</span>'
+          + '<button class="btn" id="fpGoEdit" type="button" style="margin-left:auto;padding:4px 9px;font-size:11.5px">直接编辑 / 上传新版本</button>'
+          + '</div>'
+        body.innerHTML = docxHint + (previewData.text ? renderNumberedText(previewData.text) : '<div style="padding:18px;color:var(--muted);font-size:13px">（空白 Word 文档 — 点右上角「直接编辑 / 上传新版本」即可开始写内容）</div>')
+        var ge2 = $('fpGoEdit'); if (ge2) ge2.onclick = function () { setTab('edit') }
       } else {
         body.innerHTML = renderNumberedText(previewData.text)
       }

@@ -448,7 +448,7 @@ export function checkColabToolCall(shareDir, toolName, rawArgs) {
   }
   if (FOLDER_SAFE_NO_PATH_TOOLS.has(name)) return undefined
 
-  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit') {
+  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit' || name === 'docx_read' || name === 'docx_write') {
     if (!isPathInsideRoot(shareDir, args.file_path)) {
       return `Access denied: "${String(args.file_path ?? '')}" is outside the shared folder.`
     }

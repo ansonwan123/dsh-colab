@@ -18,6 +18,7 @@
     "index.js",
     "protocol.js",
     "admin.js",
+    "docx.js",
     "join.js",
     "page.js",
     "pane.js",

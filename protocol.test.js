@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ensureRepo } from './index.js'
+import { ensureRepo, commitTurn, snapshotWorktree } from './index.js'
+import { buildDocx, readDocxText } from './docx.js'
 import {
   checkColabToolCall,
   commitDecision,
@@ -163,6 +164,46 @@ test('folder-only tool guard keeps reads, edits, patches, and shell strictly sco
     assert.match(checkColabToolCall(dir, 'pwsh', { command: 'dir C:\\' }), /disabled/)
     assert.match(checkColabToolCall(dir, 'web_search', { search_term: 'test' }), /disabled/)
     assert.match(checkColabToolCall(dir, 'session_query', { query: 'secret' }), /disabled/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('docx round-trip builds a valid ZIP docx and extracts paragraphs cleanly', () => {
+  const buf = buildDocx('Title line\n\nSecond paragraph & <xml>')
+  assert.equal(buf.subarray(0, 2).toString('ascii'), 'PK')
+  const parsed = readDocxText(buf)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.text, 'Title line\n\nSecond paragraph & <xml>')
+  assert.deepEqual(readDocxText(Buffer.alloc(0)), { ok: true, text: '' })
+})
+
+test('commitTurn commits only turn changes and leaves owner dirty files untouched', async () => {
+  const dir = await tempDir()
+  try {
+    await writeFile(join(dir, 'owner.js'), 'const a = 1\n')
+    await ensureRepo(dir)
+    await writeFile(join(dir, 'owner.js'), 'const a = 2\n')
+    await writeFile(join(dir, 'owner-new.js'), 'const b = 1\n')
+
+    const beforeHi = await snapshotWorktree(dir)
+    const hiResult = await commitTurn(dir, { name: 'gary', email: 'gary@dsh.local' }, 'colab(gary): hi', beforeHi)
+    assert.equal(hiResult, undefined)
+
+    const beforeDoc = await snapshotWorktree(dir)
+    await writeFile(join(dir, 'report.docx'), buildDocx('Hello Gary'))
+    const docResult = await commitTurn(dir, { name: 'gary', email: 'gary@dsh.local' }, 'colab(gary): add report', beforeDoc)
+    assert.equal(typeof docResult?.short, 'string')
+    assert.equal(docResult.files, 1)
+
+    const committedNames = await git('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd: dir })
+    assert.match(committedNames.stdout, /report\.docx/)
+    assert.doesNotMatch(committedNames.stdout, /owner\.js/)
+    assert.doesNotMatch(committedNames.stdout, /owner-new\.js/)
+
+    const remaining = await git('git', ['status', '--porcelain'], { cwd: dir })
+    assert.match(remaining.stdout, /owner\.js/)
+    assert.match(remaining.stdout, /owner-new\.js/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

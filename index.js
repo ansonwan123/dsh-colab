@@ -38,6 +38,7 @@ import { createServer } from 'node:http'
 import { guestPage } from './page.js'
 import { adminPage } from './admin.js'
 import { joinPage } from './join.js'
+import { buildDocx, readDocxText } from './docx.js'
 import {
   ROOM_CHUNK_BYTES,
   ROOM_PROTOCOL,
@@ -510,19 +511,63 @@ async function pendingChanges(dir) {
   return status.stdout.split('\n').filter(line => line.trim() !== '')
 }
 
+/** Snapshot dirty/untracked paths and their file fingerprints before or after a turn. */
+export async function snapshotWorktree(dir) {
+  const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'])
+  if (!status.ok) return undefined
+  const map = new Map()
+  const tokens = status.stdout.split('\0')
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]
+    if (!entry || entry.length < 4) continue
+    const code = entry.slice(0, 2)
+    const rel = entry.slice(3)
+    if (code.startsWith('R') || code.startsWith('C')) i += 1
+    let fp = 'missing'
+    try {
+      const info = statSync(join(dir, rel))
+      fp = `${String(info.size)}:${String(Math.round(info.mtimeMs))}`
+    } catch {
+      fp = 'missing'
+    }
+    map.set(rel, { code, fp })
+  }
+  return map
+}
+
 /**
- * Commit every pending change under the guest's identity.
+ * Commit only the files created or changed during this turn under the guest's identity.
+ * Existing uncommitted owner files stay untouched and uncommitted.
  * @returns the commit facts, or undefined when the turn changed nothing.
  */
-async function commitTurn(dir, identity, message) {
-  const staged = await git(dir, ['add', '-A'])
+export async function commitTurn(dir, identity, message, beforeSnap) {
+  const afterSnap = await snapshotWorktree(dir)
+  if (afterSnap === undefined) return { failed: 'git status failed' }
+  const cleanPaths = []
+  const overlapping = []
+  for (const [rel, after] of afterSnap.entries()) {
+    const before = beforeSnap?.get(rel)
+    if (before === undefined) {
+      cleanPaths.push(rel)
+    } else if (before.code !== after.code || before.fp !== after.fp) {
+      overlapping.push(rel)
+    }
+  }
+  if (cleanPaths.length === 0 && overlapping.length === 0) return undefined
+  if (cleanPaths.length === 0 && overlapping.length > 0) {
+    return {
+      failed: `This request edited file(s) that already had uncommitted owner changes (${overlapping.slice(0, 4).join(', ')}), so it was not auto-committed.`,
+    }
+  }
+
+  const staged = await git(dir, ['add', '--', ...cleanPaths])
   if (!staged.ok) return { failed: staged.stderr.trim() || 'git add failed' }
-  const changes = await pendingChanges(dir)
-  if (changes === undefined) return { failed: 'git status failed' }
-  if (changes.length === 0) return undefined
+  const diffCheck = await git(dir, ['diff', '--cached', '--name-only', '--', ...cleanPaths])
+  if (!diffCheck.ok || diffCheck.stdout.trim() === '') return undefined
+
   const committed = await git(
     dir,
-    ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message],
+    ['-c', 'commit.gpgsign=false', 'commit', '--only', '-q', '-m', message, '--', ...cleanPaths],
     identityEnv(identity),
   )
   if (!committed.ok) return { failed: committed.stderr.trim() || committed.stdout.trim() || 'git commit failed' }
@@ -541,7 +586,10 @@ async function commitTurn(dir, identity, message) {
       deletions += Number.parseInt(parts[1], 10) || 0
     }
   }
-  return { sha, short, subject, files, insertions, deletions }
+  const extra = overlapping.length > 0
+    ? ` (skipped ${overlapping.slice(0, 3).join(', ')} which already had uncommitted edits)`
+    : ''
+  return { sha, short, subject: subject + extra, files, insertions, deletions }
 }
 
 /** Read one directory's recent commits, newest first. */
@@ -936,7 +984,7 @@ function createRuntime(ctx, settings, store) {
       repo = undefined
     }
     request.baseSha = repo?.head
-    const preexisting = repo !== undefined ? commitDecision(await pendingChanges(share.dir)) : undefined
+    const beforeSnap = repo !== undefined ? await snapshotWorktree(share.dir) : undefined
 
     const followAbort = new AbortController()
     let followTask = Promise.resolve()
@@ -1051,13 +1099,14 @@ function createRuntime(ctx, settings, store) {
     }
 
     if (settings.git && repo !== undefined) {
-      if (preexisting?.commit !== true) {
-        request.commitError = preexisting?.reason ?? 'This request was not committed.'
+      if (beforeSnap === undefined) {
+        request.commitError = 'git status failed, so this request was not committed.'
       } else {
         const committed = await commitTurn(
           share.dir,
           identity,
           `colab(${identity.name}): ${request.text.replace(/\s+/g, ' ').slice(0, 60)}`,
+          beforeSnap,
         )
         if (committed !== undefined && committed.failed !== undefined) {
           request.commitError = committed.failed
@@ -1440,11 +1489,30 @@ function createRuntime(ctx, settings, store) {
     return { ok: true }
   }
 
-  /** Read a bounded preview of one regular file inside a directory, with accurate PDF/Office/code classification. */
+  /** Read a bounded preview of one regular file inside a directory, with accurate PDF/Office/docx/code classification. */
   const previewFile = async (dir, relative) => {
     const rel = String(relative ?? '')
     const located = await resolveShareFile(dir, rel, settings.room)
     if (located === undefined) return { ok: false, message: 'No such file in this folder.' }
+    if (rel.toLowerCase().endsWith('.docx') && located.size <= 4 * 1024 * 1024) {
+      const full = await readFile(located.path)
+      const parsed = readDocxText(full)
+      if (parsed.ok) {
+        return {
+          ok: true,
+          path: rel,
+          size: located.size,
+          bytesText: bytesText(located.size),
+          kind: 'docx',
+          mime: MIME_BY_EXT.docx,
+          binary: false,
+          editable: true,
+          uploadable: true,
+          truncated: false,
+          text: parsed.text,
+        }
+      }
+    }
     const limit = 128 * 1024
     const chunk = await readChunk(located.path, 0, limit)
     const buffer = Buffer.from(chunk.base64, 'base64')
@@ -1507,15 +1575,16 @@ function createRuntime(ctx, settings, store) {
     return { ok: true, path: rel, binary: false, kind: info.kind, diff: '', uncommitted: false, commit: null, history: [] }
   }
 
-  /** Save a manual text edit or Office/PDF upload to one file and commit only that file under the speaker's name. */
+  /** Save a manual text edit (including `.docx` paragraph text) or Office/PDF upload to one file and commit only that file under the speaker's name. */
   const saveShareFile = async (share, identity, relative, payload) => {
     const rel = String(relative ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
     if (ignoredRelative(rel)) return { ok: false, code: 'bad-path', message: 'That path is not allowed.' }
+    const isDocx = rel.toLowerCase().endsWith('.docx')
     let buffer
     if (typeof payload.base64 === 'string') {
       buffer = Buffer.from(payload.base64, 'base64')
     } else if (typeof payload.text === 'string') {
-      buffer = Buffer.from(payload.text, 'utf8')
+      buffer = isDocx ? buildDocx(payload.text) : Buffer.from(payload.text, 'utf8')
     } else {
       return { ok: false, code: 'empty', message: 'No file content was provided.' }
     }
@@ -1545,7 +1614,7 @@ function createRuntime(ctx, settings, store) {
             const msg = note !== '' ? `colab(${who.name}): ${note}` : `colab(${who.name}): edit ${rel}`
             const committed = await git(
               share.dir,
-              ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', msg, '--', rel],
+              ['-c', 'commit.gpgsign=false', 'commit', '--only', '-q', '-m', msg, '--', rel],
               identityEnv(who),
             )
             if (committed.ok) {
@@ -1585,6 +1654,33 @@ function createRuntime(ctx, settings, store) {
     const rel = String(relative ?? '')
     if (ignoredRelative(rel)) return { ok: false, message: 'That path is not previewable.' }
     try {
+      if (rel.toLowerCase().endsWith('.docx')) {
+        const raw = await fetch(`${room.host}/room/raw?path=${encodeURIComponent(rel)}`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${room.token}` },
+          redirect: 'error',
+          signal: AbortSignal.timeout(20000),
+        })
+        if (raw.ok) {
+          const buf = await readLimited(raw, 4 * 1024 * 1024)
+          const parsed = readDocxText(buf)
+          if (parsed.ok) {
+            return {
+              ok: true,
+              path: rel,
+              size: buf.length,
+              bytesText: bytesText(buf.length),
+              kind: 'docx',
+              mime: MIME_BY_EXT.docx,
+              binary: false,
+              editable: true,
+              uploadable: true,
+              truncated: false,
+              text: parsed.text,
+            }
+          }
+        }
+      }
       const url = `${room.host}/room/file?path=${encodeURIComponent(rel)}&offset=0&limit=${String(128 * 1024)}`
       const chunk = await peerJson(url, { method: 'GET' }, room.token, 256 * 1024)
       const buffer = Buffer.from(String(chunk.base64 ?? ''), 'base64')
@@ -1622,9 +1718,12 @@ function createRuntime(ctx, settings, store) {
     if (room === undefined) throw new Error('That room is not joined here.')
     const result = await peerJson(`${room.host}/room/upload`, { method: 'POST', body: payload }, room.token)
     if (result.ok === true && typeof payload.path === 'string') {
+      const isDocx = payload.path.toLowerCase().endsWith('.docx')
       const buffer = typeof payload.base64 === 'string'
         ? Buffer.from(payload.base64, 'base64')
-        : Buffer.from(String(payload.text ?? ''), 'utf8')
+        : isDocx
+          ? buildDocx(String(payload.text ?? ''))
+          : Buffer.from(String(payload.text ?? ''), 'utf8')
       await writeRegularFile(room.dir, payload.path, buffer).catch(() => false)
     }
     return result
@@ -2658,6 +2757,91 @@ export function apply(ctx, config = {}) {
         if (share === undefined || share.folderOnly === false) return undefined
         return checkColabToolCall(share.dir, exec.name, exec.arguments)
       }), 'dsh-colab: folder-only tool guard')
+
+      if (typeof toolCtx.tools?.register === 'function') {
+        const safeResolve = (exec, filePath) => {
+          const sid = exec.agent?.session?.id ?? exec.agent?.id
+          const share = runtime.shareForSession(sid)
+          const base = share?.dir ?? exec.environment?.cwd ?? process.cwd()
+          const target = resolve(base, String(filePath ?? ''))
+          if (share !== undefined && share.folderOnly !== false) {
+            const denied = checkColabToolCall(share.dir, 'docx_read', { file_path: target })
+            if (denied !== undefined) throw new Error(denied)
+          }
+          return { base, target }
+        }
+        try {
+          toolCtx.effect(() => toolCtx.tools.register({
+            name: 'docx_read',
+            description: 'Read paragraph text from a .docx Word document inside the workspace.',
+            parameters: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                file_path: { type: 'string', description: 'Relative or absolute path to the .docx file.' },
+              },
+              required: ['file_path'],
+            },
+            environment: 'bound',
+            output: {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  path: { type: 'string' },
+                  text: { type: 'string' },
+                },
+                required: ['path', 'text'],
+              },
+              render: (_args, value) => [{ type: 'text', text: value.text === '' ? '(empty .docx document)' : value.text }],
+            },
+            async execute(args, exec) {
+              const { target } = safeResolve(exec, args?.file_path)
+              const raw = await readFile(target)
+              const parsed = readDocxText(raw)
+              if (!parsed.ok) throw new Error('Could not parse that .docx file.')
+              return { path: target, text: parsed.text }
+            },
+          }), 'dsh-colab: docx_read tool')
+
+          toolCtx.effect(() => toolCtx.tools.register({
+            name: 'docx_write',
+            description: 'Create or update a .docx Word document with plain paragraph text (one paragraph per line).',
+            parameters: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                file_path: { type: 'string', description: 'Relative or absolute path to the .docx file.' },
+                text: { type: 'string', description: 'Document text; newlines separate paragraphs.' },
+              },
+              required: ['file_path', 'text'],
+            },
+            environment: 'bound',
+            output: {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  path: { type: 'string' },
+                  bytes: { type: 'integer' },
+                },
+                required: ['path', 'bytes'],
+              },
+              render: (_args, value) => [{ type: 'text', text: `Wrote ${String(value.bytes)} bytes to ${value.path}` }],
+            },
+            async execute(args, exec) {
+              const { base, target } = safeResolve(exec, args?.file_path)
+              const rel = target.slice(resolve(base).length).replace(/^[\\/]+/, '').replace(/\\/g, '/')
+              const buf = buildDocx(String(args?.text ?? ''))
+              const ok = await writeRegularFile(base, rel, buf)
+              if (!ok) throw new Error('Could not write .docx file safely.')
+              return { path: target, bytes: buf.length }
+            },
+          }), 'dsh-colab: docx_write tool')
+        } catch {
+          // Older DSH hosts with different tool schema rules still load the plugin cleanly.
+        }
+      }
     })
   }
   ctx.effect(() => startSurface(runtime, settings, localSecret), 'dsh-colab: sharing surface')
