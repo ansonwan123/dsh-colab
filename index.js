@@ -1999,16 +1999,19 @@ function isLocalRaw(req, url, secret) {
 
 /** Stream live chat state and token deltas over Server-Sent Events. */
 function openSse(req, res, runtime, shareId, buildState) {
+  req.socket?.setNoDelay?.(true)
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
+    'content-encoding': 'identity',
     'cache-control': 'no-cache, no-transform',
-    'connection': 'keep-alive',
     'x-accel-buffering': 'no',
   })
+  res.flushHeaders?.()
   const writeEvent = (name, payload) => {
     if (res.writableEnded || res.destroyed) return
     res.write(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`)
   }
+  res.write(': ok\n\n')
   writeEvent('state', buildState())
   const unsubscribe = runtime.subscribe(shareId, (event) => {
     if (event.type === 'delta') {
@@ -2020,7 +2023,7 @@ function openSse(req, res, runtime, shareId, buildState) {
   const heartbeat = setInterval(() => {
     if (res.writableEnded || res.destroyed) return
     res.write(': ping\n\n')
-  }, 20000)
+  }, 15000)
   const close = () => {
     clearInterval(heartbeat)
     unsubscribe()
@@ -2051,10 +2054,11 @@ async function proxyRoomEvents(req, res, room) {
   }
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
+    'content-encoding': 'identity',
     'cache-control': 'no-cache, no-transform',
-    'connection': 'keep-alive',
     'x-accel-buffering': 'no',
   })
+  res.flushHeaders?.()
   const reader = upstream.body.getReader()
   try {
     for (;;) {

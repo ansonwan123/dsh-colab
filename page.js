@@ -277,6 +277,7 @@ ${NEW_FILE_MODAL_HTML}
   var sending = false
   var es = null
   var pollTimer = null
+  var lastSseAt = 0
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -514,14 +515,45 @@ ${PANE_SCRIPT}
     $('liveText').textContent = label
   }
 
+  function loadState(forceScroll) {
+    return api('state').then(function (value) {
+      var prevCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
+      requests = value.requests || []
+      if (value.share) {
+        boot.paused = value.share.paused === true
+        $('mode').textContent = boot.paused ? 'paused' : 'shared folder'
+        $('mode').className = 'pill' + (boot.paused ? ' warn' : '')
+      }
+      setBanner('')
+      reconcile(forceScroll)
+      var nextCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
+      if (nextCommits > prevCommits) { loadFiles(); filePane.refresh() }
+      scheduleStatePoll()
+    }).catch(function (e) {
+      setBanner(e.message)
+      scheduleStatePoll()
+    })
+  }
+
+  function scheduleStatePoll() {
+    clearTimeout(pollTimer)
+    var hasActive = requests.some(function (r) { return r.status === 'queued' || r.status === 'running' }) || optimistic.length > 0
+    var sseFresh = Date.now() - lastSseAt < 4000
+    if (hasActive && !sseFresh) {
+      pollTimer = setTimeout(function () { loadState(false) }, 1200)
+    } else if (!sseFresh) {
+      pollTimer = setTimeout(function () { loadState(false) }, 5000)
+    }
+  }
+
   function connectSse() {
     if (es) es.close()
-    clearTimeout(pollTimer)
     var first = true
     es = new EventSource(boot.sse + '?k=' + encodeURIComponent(boot.token))
     es.onopen = function () { setLive(true, 'Live'); setBanner('') }
     es.addEventListener('state', function (ev) {
       try {
+        lastSseAt = Date.now()
         var value = JSON.parse(ev.data)
         var prevCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
         requests = value.requests || []
@@ -530,18 +562,19 @@ ${PANE_SCRIPT}
           $('mode').textContent = boot.paused ? 'paused' : 'shared folder'
           $('mode').className = 'pill' + (boot.paused ? ' warn' : '')
         }
-        reconcile(first)
+        reconcile(first && !document.querySelectorAll('.turn').length)
         first = false
         var nextCommits = requests.filter(function (m) { return m.commit && m.commit.short }).length
         if (nextCommits > prevCommits) { loadFiles(); filePane.refresh() }
+        scheduleStatePoll()
       } catch (e) {}
     })
     es.addEventListener('delta', function (ev) {
-      try { applyDelta(JSON.parse(ev.data)) } catch (e) {}
+      try { lastSseAt = Date.now(); applyDelta(JSON.parse(ev.data)) } catch (e) {}
     })
     es.onerror = function () {
-      setLive(false, 'Reconnecting…')
-      api('state').then(function (v) { requests = v.requests || []; reconcile(false) }).catch(function (e) { setBanner(e.message) })
+      setLive(false, 'Polling')
+      loadState(false)
     }
   }
 
@@ -560,7 +593,9 @@ ${PANE_SCRIPT}
     setBanner('')
     reconcile(true)
 
-    api('submit', { text: text }).catch(function (error) {
+    api('submit', { text: text }).then(function () {
+      loadState(true)
+    }).catch(function (error) {
       optimistic = optimistic.filter(function (o) { return o.id !== localId })
       reconcile(false)
       setBanner(error.message)
@@ -596,6 +631,7 @@ ${PANE_SCRIPT}
     onCreated: function (path) { loadFiles(); filePane.open(path, 'preview') }
   })
   loadFiles()
+  loadState(true)
   connectSse()
 })()
 </script>
